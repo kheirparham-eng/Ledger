@@ -9,7 +9,11 @@ const OPERATIONS: OperationName[] = [
   'categories.list', 'categories.create', 'categories.update', 'categories.delete',
   'transactions.list', 'transactions.get', 'transactions.create', 'transactions.update', 'transactions.delete',
   'transfers.list', 'transfers.get', 'transfers.create', 'transfers.update', 'transfers.delete',
-  'dashboard.summary', 'reports.summary', 'data.backup', 'data.selectBackup', 'data.restore', 'data.exportCsv',
+  'dashboard.summary', 'reports.summary',
+  'networth.trend', 'spending.daily',
+  'budgets.list', 'budgets.create', 'budgets.update', 'budgets.delete',
+  'goals.list', 'goals.create', 'goals.update', 'goals.delete',
+  'data.backup', 'data.selectBackup', 'data.restore', 'data.exportCsv',
 ];
 const allowed = new Set<string>(OPERATIONS);
 

@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { ReportData } from '../../shared/types';
+import type { DailySpending, MonthlyBudget, ReportData } from '../../shared/types';
 import { useApp } from '../lib/app-context';
 import { api, errorMessage } from '../lib/api';
 import { ACCOUNT_TYPE_LABEL } from '../lib/constants';
 import { currencyLabel, formatAmount, isoToJalali, jalaliToIso, toPersianDigits, todayIso } from '../lib/format';
 import { DatePicker } from '../components/Fields';
 import { Icon } from '../components/Icon';
-import { DonutChart, IncomeExpenseChart, TrendChart } from '../components/Charts';
+import { DonutChart, IncomeExpenseChart, SpendingCalendar, TrendChart } from '../components/Charts';
 
 function monthsBack(count: number): string {
   const j = isoToJalali(todayIso());
@@ -16,8 +16,10 @@ function monthsBack(count: number): string {
 }
 
 export function ReportsPage() {
-  const { settings, dataVersion, toast } = useApp();
+  const { settings, dataVersion, toast, openModal } = useApp();
   const [data, setData] = useState<ReportData | null>(null);
+  const [budgets, setBudgets] = useState<MonthlyBudget[]>([]);
+  const [spending, setSpending] = useState<DailySpending[]>([]);
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [preset, setPreset] = useState('year');
@@ -41,6 +43,26 @@ export function ReportsPage() {
       .then((r) => { if (alive) setData(r); })
       .catch((e) => toast(errorMessage(e), 'error'))
       .finally(() => { if (alive) setLoading(false); });
+    return () => { alive = false; };
+  }, [from, to, dataVersion, toast]);
+
+  // Fetch budgets for the current Jalali month so the UI can compare plan vs actual.
+  useEffect(() => {
+    let alive = true;
+    const j = isoToJalali(todayIso());
+    const month = `${j.jy}-${String(j.jm).padStart(2, '0')}`;
+    api<MonthlyBudget[]>('budgets.list', { month })
+      .then((b) => { if (alive) setBudgets(b); })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, [dataVersion, toast]);
+
+  // Fetch daily spending for the selected range to render the spending calendar.
+  useEffect(() => {
+    let alive = true;
+    api<DailySpending[]>('spending.daily', { from, to })
+      .then((s) => { if (alive) setSpending(s); })
+      .catch(() => undefined);
     return () => { alive = false; };
   }, [from, to, dataVersion, toast]);
 
@@ -114,6 +136,86 @@ export function ReportsPage() {
                     </tbody>
                   </table>
                 </div>
+              </section>
+
+              {/* Budget vs actual for the current Jalali month */}
+              <section className="card table-card wide">
+                <div className="card-head padded">
+                  <div>
+                    <h2>بودجه به‌ مقایسه هزینه</h2>
+                    <p>مقایسه بودجه تعریف‌شده با هزینه‌های ثبت‌شده در ماه جاری</p>
+                  </div>
+                </div>
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>دسته‌بندی</th>
+                        <th className="num">بودجه</th>
+                        <th className="num">مصرف شده</th>
+                        <th className="num">باقی‌مانده</th>
+                        <th>وضعیت</th>
+                        <th className="actions-col">عملیات</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {budgets.length ? budgets.map((b) => {
+                        const spent = b.spent ?? 0;
+                        const remaining = b.amount - spent;
+                        const over = spent > b.amount;
+                        return (
+                          <tr key={b.id}>
+                            <td>
+                              <div className="tx-cell">
+                                <span className="category-dot" style={{ background: b.category_color ?? '#8d99ae' }} />
+                                <div><strong>{b.category_name}</strong></div>
+                              </div>
+                            </td>
+                            <td className="num amount">{formatAmount(b.amount, settings)}</td>
+                            <td className={`num amount ${over ? 'negative' : 'positive'}`}>
+                              {formatAmount(spent, settings)}
+                            </td>
+                            <td className={`num amount ${remaining < 0 ? 'negative' : 'positive'}`}>
+                              {formatAmount(remaining, settings)}
+                            </td>
+                            <td>
+                              <span className={`tag ${over ? 'expense' : 'income'}`}>
+                                {over ? 'بیش از بودجه' : 'در بودجه'}
+                              </span>
+                            </td>
+                            <td className="actions-col">
+                              <div className="row-actions">
+                                <button className="icon-button" title="ویرایش" onClick={() => openModal({ kind: 'budget', id: b.id, month: b.month })}><Icon name="edit" size={16} /></button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      }) : (
+                        <tr>
+                          <td colSpan={6} className="muted" style={{ textAlign: 'center', padding: 20 }}>
+                            هنوز بودجه‌ای برای ماه جاری تعریف نشده است.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, padding: 16 }}>
+                  <button className="btn btn-primary" onClick={() => openModal({ kind: 'budget' })}>
+                    <Icon name="plus" size={17} />تعریف بودجه جدید
+                  </button>
+                </div>
+              </section>
+
+              {/* Spending calendar */}
+              <section className="card chart-card wide">
+                <div className="card-head padded">
+                  <div>
+                    <h2>تقویم هزینه روزانه</h2>
+                    <p>هزینه‌های ثبت شده در هر روز در بازه انتخاب‌شده</p>
+                  </div>
+                </div>
+                <SpendingCalendar data={spending} settings={settings} />
               </section>
             </div>
           </>

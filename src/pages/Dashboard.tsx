@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { DashboardData } from '../../shared/types';
+import type { DashboardData, NetWorthPoint, SavingsGoal } from '../../shared/types';
 import { useApp } from '../lib/app-context';
 import { api, errorMessage } from '../lib/api';
 import { currencyLabel, formatAmount, formatMonth, isoToJalali, jalaliToIso, toPersianDigits, todayIso } from '../lib/format';
 import { DatePicker } from '../components/Fields';
 import { Icon } from '../components/Icon';
-import { DonutChart, IncomeExpenseChart } from '../components/Charts';
+import { DonutChart, IncomeExpenseChart, NetWorthChart } from '../components/Charts';
 import { TransactionList } from '../components/TransactionList';
 
 function monthsBack(count: number): string {
@@ -18,6 +18,8 @@ function monthsBack(count: number): string {
 export function DashboardPage() {
   const { settings, dataVersion, openModal, navigate, toast } = useApp();
   const [data, setData] = useState<DashboardData | null>(null);
+  const [networth, setNetworth] = useState<NetWorthPoint[]>([]);
+  const [goals, setGoals] = useState<SavingsGoal[]>([]);
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [preset, setPreset] = useState('all');
@@ -30,6 +32,22 @@ export function DashboardPage() {
       .then((result) => { if (alive) setData(result); })
       .catch((e) => toast(errorMessage(e), 'error'))
       .finally(() => { if (alive) setLoading(false); });
+    return () => { alive = false; };
+  }, [from, to, dataVersion, toast]);
+
+  useEffect(() => {
+    let alive = true;
+    api<SavingsGoal[]>('goals.list')
+      .then((g) => { if (alive) setGoals(g); })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, [dataVersion, toast]);
+
+  useEffect(() => {
+    let alive = true;
+    api<NetWorthPoint[]>('networth.trend', { from, to })
+      .then((n) => { if (alive) setNetworth(n); })
+      .catch(() => undefined);
     return () => { alive = false; };
   }, [from, to, dataVersion, toast]);
 
@@ -99,6 +117,13 @@ export function DashboardPage() {
       </div>
 
       <div className="dashboard-grid">
+        <section className="card chart-card wide">
+          <div className="card-head">
+            <div><h2>روند خالص سرمایه</h2><p>تغییر موجودی کل حساب‌ها در طول زمان</p></div>
+          </div>
+          <NetWorthChart data={networth} settings={settings} />
+        </section>
+
         <section className="card chart-card">
           <div className="card-head">
             <div><h2>درآمد در برابر هزینه</h2><p>روند ماهانه در بازه انتخاب‌شده</p></div>
@@ -132,6 +157,41 @@ export function DashboardPage() {
               <div className="summary-foot">جمع کل تراکنش‌ها: {toPersianDigits(data.transactionCount)}</div>
             </>
           ) : <div className="empty-inline">داده‌ای برای نمایش وجود ندارد.</div>}
+        </section>
+
+        {/* Savings goals */}
+        <section className="card">
+          <div className="card-head">
+            <div><h2>اهداف پس‌انداز</h2><p>پیشرفت در برابر هدف هر ماه</p></div>
+            <button className="link-button" onClick={() => openModal({ kind: 'goal' })}>تعریف هدف جدید <Icon name="chevronLeft" size={15} /></button>
+          </div>
+          {goals.length === 0 ? (
+            <div className="empty-inline">هنوز هدف پس‌اندازی تعریف نشده است.</div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: '0 20px 16px' }}>
+              {goals.map((g) => {
+                const pct = g.target_amount > 0 ? Math.min(100, Math.round((g.current_amount / g.target_amount) * 100)) : 0;
+                const remaining = g.target_amount - g.current_amount;
+                return (
+                  <div key={g.id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <strong>{g.name}</strong>
+                      <span className="muted">{toPersianDigits(pct)}٪</span>
+                    </div>
+                    <div style={{ height: 6, background: 'var(--surface-hover)', borderRadius: 3, overflow: 'hidden' }}>
+                      <div style={{ height: '100%', width: `${pct}%`, background: pct >= 100 ? 'var(--income)' : 'var(--primary)' }} />
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11.5px' }}>
+                      <span className="muted">{formatAmount(g.current_amount, settings)} {currencyLabel(settings)}</span>
+                      <span className={remaining <= 0 ? 'positive' : 'muted'}>
+                        {remaining <= 0 ? 'وصول شد' : `باقی: ${formatAmount(remaining, settings)}`}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </section>
       </div>
     </div>

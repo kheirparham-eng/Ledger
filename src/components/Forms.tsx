@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
-import type { Account, Category, Transaction, Transfer, TxType } from '../../shared/types';
+import type { Account, Category, MonthlyBudget, MonthlyBudgetInput, SavingsGoal, SavingsGoalInput, Transaction, Transfer, TxType } from '../../shared/types';
 import { api, errorMessage } from '../lib/api';
 import { ACCOUNT_TYPES, TYPE_LABEL } from '../lib/constants';
-import { parseTomanToRial, rialToTomanInput, todayIso } from '../lib/format';
+import { PERSIAN_MONTHS, parseTomanToRial, rialToTomanInput, todayIso } from '../lib/format';
 import { DatePicker, Field, MoneyInput, Select, TextArea, TextInput } from './Fields';
 import { Icon } from './Icon';
 import { Modal } from './Modal';
@@ -45,9 +45,6 @@ export function TransactionFormModal({ open, id, onClose, onSaved, presetType }:
 
   useEffect(() => {
     if (!open) return;
-    // Guard against a response that lands after the modal was closed or pointed
-    // at another record — it would otherwise overwrite the freshly reset fields
-    // and let the user save a duplicate or the wrong record.
     let alive = true;
     setError('');
     setType(presetType ?? 'expense');
@@ -329,6 +326,163 @@ export function CategoryFormModal({ open, id, presetType, onClose, onSaved }: Fo
           {COLORS.map((c) => <button type="button" key={c} aria-label={`رنگ ${c}`}
             className={`color-dot ${color === c ? 'active' : ''}`} style={{ background: c }} onClick={() => setColor(c)} />)}
         </div>
+      </div>
+      <ErrorLine error={error} />
+    </Modal>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* monthly budget form                                                 */
+/* ------------------------------------------------------------------ */
+
+export function BudgetFormModal({ open, id, onClose, onSaved }: FormProps & { month?: string }) {
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [categoryId, setCategoryId] = useState<number | ''>('');
+  const [amount, setAmount] = useState('');
+  const [month, setMonth] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    setError(''); setAmount(''); setCategoryId(''); setMonth(month ?? '');
+    void api<Category[]>('categories.list', { type: 'expense' })
+      .then((c) => { if (alive) setCategories(c); })
+      .catch(() => undefined);
+    if (id) {
+      void api<MonthlyBudget[]>('budgets.list').then((bs) => {
+        if (!alive) return;
+        const b = bs.find((x) => x.id === id);
+        if (!b) return;
+        setCategoryId(b.category_id); setAmount(rialToTomanInput(b.amount)); setMonth(b.month);
+      }).catch((e) => { if (alive) setError(errorMessage(e)); });
+    }
+    return () => { alive = false; };
+  }, [open, id, month]);
+
+  const submit = async () => {
+    setError('');
+    try {
+      const rial = parseTomanToRial(amount);
+      if (!categoryId) throw new Error('لطفاً دسته‌بندی را انتخاب کنید.');
+      if (!month) throw new Error('لطفاً ماه را انتخاب کنید.');
+      setBusy(true);
+      const payload: MonthlyBudgetInput = { category_id: Number(categoryId), month, amount: rial };
+      if (id) await api('budgets.update', { ...payload, id });
+      else await api('budgets.create', payload);
+      onSaved(id ? 'بودجه به‌روزرسانی شد.' : 'بودجه جدید تعریف شد.');
+      onClose();
+    } catch (e) { setError(errorMessage(e)); }
+    finally { setBusy(false); }
+  };
+
+  const monthLabel = month ? `${PERSIAN_MONTHS[Number(month.split('-')[1]) - 1]} ${month.split('-')[0]}` : '';
+
+  return (
+    <Modal open={open} onClose={onClose} title={id ? 'ویرایش بودجه ماهانه' : 'تعریف بودجه ماهانه'}
+      width={520}
+      footer={<>
+        <button className="btn btn-ghost" onClick={onClose} disabled={busy}>انصراف</button>
+        <button className="btn btn-primary" onClick={submit} disabled={busy}>{busy ? 'در حال ذخیره…' : id ? 'ذخیره تغییرات' : 'ثبت بودجه'}</button>
+      </>}>
+      <div className="form-grid">
+        <Field label="دسته‌بندی" required>
+          <Select value={categoryId} onChange={setCategoryId} placeholder="انتخاب دسته"
+            options={categories.map((c) => ({ value: c.id, label: c.name }))} />
+        </Field>
+        <Field label="ماه" required>
+          <div className="select-wrap">
+            <input className="input select" value={month} readOnly onFocus={() => setMonth(todayIso().slice(0, 7))}
+              placeholder="مثلاً ۱۴۰۵/۰۱" />
+          </div>
+          <span className="field-hint">فرمت: سال/ماه (شمسی)</span>
+        </Field>
+        <Field label="مبلغ (تومان)" required>
+          <MoneyInput value={amount} onChange={setAmount} />
+        </Field>
+      </div>
+      {monthLabel && <div className="modal-note">بودجه برای «{monthLabel}»</div>}
+      <ErrorLine error={error} />
+    </Modal>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* savings goal form                                                   */
+/* ------------------------------------------------------------------ */
+
+export function SavingsGoalFormModal({ open, id, onClose, onSaved }: FormProps) {
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [name, setName] = useState('');
+  const [target, setTarget] = useState('');
+  const [current, setCurrent] = useState('0');
+  const [accountId, setAccountId] = useState<number | ''>('');
+  const [targetDate, setTargetDate] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    setError(''); setName(''); setTarget(''); setCurrent('0'); setAccountId(''); setTargetDate('');
+    void api<Account[]>('accounts.list')
+      .then((a) => { if (alive) setAccounts(a); })
+      .catch(() => undefined);
+    if (id) {
+      void api<SavingsGoal[]>('goals.list', { include_archived: true })
+        .then((gs) => {
+          if (!alive) return;
+          const g = gs.find((x) => x.id === id);
+          if (!g) return;
+          setName(g.name); setTarget(rialToTomanInput(g.target_amount));
+          setCurrent(rialToTomanInput(g.current_amount));
+          setAccountId(g.account_id ?? ''); setTargetDate(g.target_date ?? '');
+        }).catch((e) => { if (alive) setError(errorMessage(e)); });
+    }
+    return () => { alive = false; };
+  }, [open, id]);
+
+  const submit = async () => {
+    setError('');
+    try {
+      if (!name.trim()) throw new Error('لطفاً نام هدف را وارد کنید.');
+      const targetRial = parseTomanToRial(target);
+      const currentRial = parseTomanToRial(current, true);
+      if (currentRial > targetRial) throw new Error('مبلغ فعلی نمی‌تواند بیش از هدف باشد.');
+      setBusy(true);
+      const payload: SavingsGoalInput = {
+        name, target_amount: targetRial, current_amount: currentRial,
+        account_id: accountId ? Number(accountId) : undefined,
+        target_date: targetDate || undefined,
+      };
+      if (id) await api('goals.update', { ...payload, id });
+      else await api('goals.create', payload);
+      onSaved(id ? 'هدف به‌روزرسانی شد.' : 'هدف پس‌انداز جدید تعریف شد.');
+      onClose();
+    } catch (e) { setError(errorMessage(e)); }
+    finally { setBusy(false); }
+  };
+
+  const accountOptions = accounts.filter((a) => !a.archived).map((a) => ({ value: a.id, label: a.name }));
+
+  return (
+    <Modal open={open} onClose={onClose} title={id ? 'ویرایش هدف پس‌انداز' : 'تعریف هدف پس‌انداز'}
+      width={520}
+      footer={<>
+        <button className="btn btn-ghost" onClick={onClose} disabled={busy}>انصراف</button>
+        <button className="btn btn-primary" onClick={submit} disabled={busy}>{busy ? 'در حال ذخیره…' : id ? 'ذخیره تغییرات' : 'ثبت هدف'}</button>
+      </>}>
+      <Field label="نام هدف" required><TextInput value={name} onChange={setName} placeholder="مثلاً: خرید ماشین" autoFocus /></Field>
+      <div className="form-grid">
+        <Field label="مبلغ هدف (تومان)" required><MoneyInput value={target} onChange={setTarget} /></Field>
+        <Field label="مبلغ فعلی (تومان)"><MoneyInput value={current} onChange={setCurrent} placeholder="۰" /></Field>
+      </div>
+      <div className="form-grid">
+        <Field label="حساب مرتبط"><Select value={accountId} onChange={setAccountId} placeholder="انتخاب حساب"
+            options={accountOptions} /></Field>
+        <Field label="تاریخ هدف"><DatePicker value={targetDate} onChange={setTargetDate} placeholder="اختیاری" /></Field>
       </div>
       <ErrorLine error={error} />
     </Modal>

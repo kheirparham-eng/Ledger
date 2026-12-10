@@ -1,6 +1,8 @@
 import { useState } from 'react';
-import type { AppSettings, CategorySlice, MonthPoint } from '../../shared/types';
-import { compactMoney, formatAmount, formatMonth, percent, shortMonth, toPersianDigits } from '../lib/format';
+import { jalaaliMonthLength, toGregorian } from 'jalaali-js';
+import type { AppSettings, CategorySlice, DailySpending, MonthPoint, NetWorthPoint } from '../../shared/types';
+import { compactMoney, formatAmount, formatDate, formatMonth, percent, shortMonth, toPersianDigits, todayIso, isoToJalali, jalaliToIso, WEEKDAYS, PERSIAN_MONTHS } from '../lib/format';
+import { Icon } from './Icon';
 
 type Settings = Partial<AppSettings> | null | undefined;
 
@@ -143,6 +145,138 @@ export function TrendChart({ data, settings }: { data: MonthPoint[]; settings?: 
           <span>خالص: {formatAmount(data[hover].net, settings)}</span>
         </div>
       )}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* net worth trend                                                     */
+/* ------------------------------------------------------------------ */
+
+export function NetWorthChart({ data, settings }: { data: NetWorthPoint[]; settings?: Settings }) {
+  const [hover, setHover] = useState<number | null>(null);
+  if (!data.length) return <div className="chart-empty">داده‌ای برای نمایش روند موجودی وجود ندارد.</div>;
+  const w = 720, h = 250, left = 58, right = 16, top = 20, bottom = 38;
+  const plotW = w - left - right;
+  const plotH = h - top - bottom;
+  const balances = data.map((d) => d.balance);
+  const max = Math.max(...balances, 0);
+  const min = Math.min(...balances, 0);
+  const range = max - min || 1;
+  const step = plotW / Math.max(data.length - 1, 1);
+  const x = (i: number) => left + i * step;
+  const y = (v: number) => top + plotH - ((v - min) / range) * plotH;
+  const line = balances.map((v, i) => `${i === 0 ? 'M' : 'L'} ${x(i)} ${y(v)}`).join(' ');
+
+  return (
+    <div className="chart-wrap">
+      <svg viewBox={`0 0 ${w} ${h}`} className="chart-svg" role="img" aria-label="روند خالص سرمایه">
+        <line x1={left} x2={w - right} y1={top + plotH} y2={top + plotH} className="grid-line" />
+        {[0, 0.5, 1].map((f) => {
+          const val = min + range * f;
+          return (
+            <g key={f}>
+              <line x1={left} x2={w - right} y1={y(val)} y2={y(val)} className="grid-line" />
+              <text x={left - 8} y={y(val) + 4} textAnchor="end" className="axis-text">
+                {compactMoney(val, settings)}
+              </text>
+            </g>
+          );
+        })}
+        <path d={line} className="trend-line" />
+        {balances.map((v, i) => (
+          <g key={i} onMouseEnter={() => setHover(i)} onMouseLeave={() => setHover(null)}>
+            <circle cx={x(i)} cy={y(v)} r={hover === i ? 5 : 3} className="trend-dot" />
+            <rect x={x(i) - 14} y={top} width={28} height={plotH} fill="transparent" />
+          </g>
+        ))}
+        {data.length > 1 && <text x={left} y={h - 6} textAnchor="start" className="axis-text">{data[0].date}</text>}
+        {data.length > 1 && <text x={w - right} y={h - 6} textAnchor="end" className="axis-text">{data[data.length - 1].date}</text>}
+      </svg>
+      {hover !== null && (
+        <div className="chart-tooltip" style={{ left: `${(x(hover) / w) * 100}%`, top: '8%' }}>
+          <strong>{data[hover].date}</strong>
+          <span>موجودی کل: {formatAmount(data[hover].balance, settings)}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* spending calendar                                                    */
+/* ------------------------------------------------------------------ */
+
+export function SpendingCalendar({ data, settings }: { data: DailySpending[]; settings?: Settings }) {
+  const [view, setView] = useState<{ jy: number; jm: number } | null>(null);
+  const today = todayIso();
+  const current = view ?? isoToJalali(today);
+
+  const daysInMonth = jalaaliMonthLength(current.jy, current.jm);
+  const g = toGregorian(current.jy, current.jm, 1);
+  const firstWeekday = (new Date(g.gy, g.gm - 1, g.gd).getDay() + 1) % 7; // 0=Sat in Iran
+
+  const spendingByDate = new Map<string, number>();
+  for (const d of data) spendingByDate.set(d.date, d.amount);
+
+  const monthLabel = `${PERSIAN_MONTHS[current.jm - 1]} ${toPersianDigits(current.jy)}`;
+
+  const isToday = (d: number) => {
+    const iso = jalaliToIso(current.jy, current.jm, d);
+    return iso === today;
+  };
+
+  const getDayColor = (amount: number) => {
+    if (amount === 0) return 'var(--surface-hover)';
+    if (amount < 500_000) return '#e6f6ef';
+    if (amount < 2_000_000) return '#cde8e0';
+    return '#a8d5cd';
+  };
+
+  return (
+    <div className="card">
+      <div className="card-head">
+        <div>
+          <h2>تقویم هزینه روزانه</h2>
+          <p>هزینه‌های ثبت شده در هر روز ماه</p>
+        </div>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <button className="icon-button" onClick={() => setView({ jy: current.jy, jm: current.jm - 1 || 12 })}>
+            <Icon name="chevronRight" size={16} />
+          </button>
+          <span className="stat-label" style={{ fontSize: '13px', fontWeight: 600 }}>{monthLabel}</span>
+          <button className="icon-button" onClick={() => setView({ jy: current.jy, jm: current.jm + 1 || 1 })}>
+            <Icon name="chevronLeft" size={16} />
+          </button>
+          <button className="btn btn-sm btn-secondary" onClick={() => setView(null)}>امروز</button>
+        </div>
+      </div>
+      <div style={{ padding: '0 16px 16px' }}>
+        <div className="calendar-grid calendar-weekdays">
+          {WEEKDAYS.map((w) => <span key={w}>{w.slice(0, 1)}</span>)}
+        </div>
+        <div className="calendar-grid" style={{ marginBottom: 8 }}>
+          {[...Array(firstWeekday).fill(null), ...Array.from({ length: daysInMonth }, (_, i) => i + 1)].map((day, i) => {
+            if (day === null) return <span key={`e${i}`} />;
+            const iso = jalaliToIso(current.jy, current.jm, day);
+            const amount = spendingByDate.get(iso) ?? 0;
+            return (
+              <button
+                key={iso}
+                className={`cal-day ${isToday(day) ? 'today' : ''} ${amount > 0 ? 'has-spending' : ''}`}
+                style={{ background: getDayColor(amount), color: amount > 0 ? 'var(--text)' : 'var(--text-muted)' }}
+                title={`${formatDate(iso)}: ${formatAmount(amount, settings)}`}
+              >
+                {toPersianDigits(day)}
+              </button>
+            );
+          })}
+        </div>
+        <div className="mini-legend" style={{ justifyContent: 'center' }}>
+          <span><span style={{ display: 'inline-block', width: 10, height: 10, background: '#e6f6ef', borderRadius: 2 }} />کم</span>
+          <span><span style={{ display: 'inline-block', width: 10, height: 10, background: '#a8d5cd', borderRadius: 2 }} />زیاد</span>
+        </div>
+      </div>
     </div>
   );
 }

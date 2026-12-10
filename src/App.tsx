@@ -3,7 +3,7 @@ import type { AppSettings, TxType } from '../shared/types';
 import { AppContext, type ModalState } from './lib/app-context';
 import { api, errorMessage, isElectron } from './lib/api';
 import type { PageId } from './lib/constants';
-import { AccountFormModal, CategoryFormModal, TransactionFormModal, TransferFormModal } from './components/Forms';
+import { AccountFormModal, BudgetFormModal, CategoryFormModal, SavingsGoalFormModal, TransactionFormModal, TransferFormModal } from './components/Forms';
 import { Modal } from './components/Modal';
 import { Sidebar, ToastStack, Topbar } from './components/Shell';
 import { Icon } from './components/Icon';
@@ -107,6 +107,11 @@ export default function App() {
           onClose={closeModal} onSaved={(m) => { toast(m); bump(); }} />
         <CategoryFormModal open={active?.kind === 'category'} id={active?.kind === 'category' ? active.id : undefined}
           presetType={active?.kind === 'category' ? active.presetType : undefined}
+          onClose={closeModal} onSaved={(m) => { toast(m); bump(); }} />
+        <BudgetFormModal open={active?.kind === 'budget'} id={active?.kind === 'budget' ? active.id : undefined}
+          month={active?.kind === 'budget' ? active.month : undefined}
+          onClose={closeModal} onSaved={(m) => { toast(m); bump(); }} />
+        <SavingsGoalFormModal open={active?.kind === 'goal'} id={active?.kind === 'goal' ? active.id : undefined}
           onClose={closeModal} onSaved={(m) => { toast(m); bump(); }} />
 
         <Modal open={infoModal !== null} onClose={() => setInfoModal(null)} title={infoModal === 'help' ? 'راهنما' : 'درباره لِجر'}

@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { closeLedger, executeOperation, initLedger } from '../shared/db';
-import type { Account, Category, DashboardData, ListResult, ReportData, Transaction, Transfer } from '../shared/types';
+import type { Account, Category, DashboardData, DailySpending, ListResult, MonthlyBudget, NetWorthPoint, ReportData, SavingsGoal, Transaction, Transfer } from '../shared/types';
 import { formatDate, formatMoney, normalizeMoneyDigits, parseTomanToRial, rialToTomanInput, sanitizeMoneyInput, todayIso } from '../src/lib/format';
 import { toGregorian, toJalaali } from 'jalaali-js';
 
@@ -402,5 +402,194 @@ describe('backup and export', () => {
     // a note starting with "=" must not reach Excel as a live formula
     assert.ok(content.includes("'=SUM(A1:A9)"), 'formula should be prefixed');
     assert.ok(!content.includes('"=SUM'), 'formula must not be quoted raw');
+  });
+});
+
+describe('monthly budgets', () => {
+  it('creates, lists, updates and deletes a budget', async () => {
+    const a = await account('اصلی', 1_000_000);
+    const cats = await op<Category[]>('categories.list', { type: 'expense' });
+    const food = cats.find((c) => c.name === 'خوراک')!;
+
+    // Create a budget for Farvardin 1405 (2026-03-21 to 2026-04-19 Gregorian)
+    const budget = await op<MonthlyBudget>('budgets.create', {
+      category_id: food.id, month: '1405-01', amount: 2_000_000,
+    });
+    assert.equal(budget.category_id, food.id);
+    assert.equal(budget.month, '1405-01');
+    assert.equal(budget.amount, 2_000_000);
+
+    // List budgets for that month
+    const list = await op<MonthlyBudget[]>('budgets.list', { month: '1405-01' });
+    assert.equal(list.length, 1);
+    assert.equal(list[0].id, budget.id);
+    assert.equal(list[0].spent, 0);
+
+    // Add an expense in that category and month — spent should update
+    await tx('expense', 500_000, a.id, food.id, '2026-04-01');
+    const updated = await op<MonthlyBudget[]>('budgets.list', { month: '1405-01' });
+    assert.equal(updated[0].spent, 5_000_000);
+
+    // Update the budget
+    await op('budgets.update', { id: budget.id, category_id: food.id, month: '1405-01', amount: 3_000_000 });
+    const updated2 = await op<MonthlyBudget[]>('budgets.list', { month: '1405-01' });
+    assert.equal(updated2[0].amount, 3_000_000);
+
+    // Delete the budget
+    await op('budgets.delete', { id: budget.id });
+    const after = await op<MonthlyBudget[]>('budgets.list', { month: '1405-01' });
+    assert.equal(after.length, 0);
+  });
+
+  it('rejects duplicate budget for same category and month', async () => {
+    const cats = await op<Category[]>('categories.list', { type: 'expense' });
+    const food = cats.find((c) => c.name === 'خوراک')!;
+    await op('budgets.create', { category_id: food.id, month: '1405-02', amount: 1_000_000 });
+    await assert.rejects(
+      () => op('budgets.create', { category_id: food.id, month: '1405-02', amount: 2_000_000 }),
+      /قبلاً/,
+    );
+  });
+
+  it('rejects invalid month format and non-expense category', async () => {
+    const cats = await op<Category[]>('categories.list', { type: 'income' });
+    const salary = cats.find((c) => c.name === 'حقوق')!;
+    await assert.rejects(
+      () => op('budgets.create', { category_id: salary.id, month: '1405-01', amount: 1_000_000 }),
+      /مطابقت/,
+    );
+    await assert.rejects(
+      () => op('budgets.create', { category_id: 1, month: 'not-a-month', amount: 1_000_000 }),
+      /نامعتبر/,
+    );
+  });
+});
+
+describe('savings goals', () => {
+  it('creates, lists, updates and deletes a savings goal', async () => {
+    const a = await account(' پسانداز', 5_000_000, 'savings');
+    const cats = await op<Category[]>('categories.list', { type: 'expense' });
+    const food = cats.find((c) => c.name === 'خوراک')!;
+    await tx('expense', 1_000_000, a.id, food.id);
+
+    // Create a savings goal
+    const goal = await op<SavingsGoal>('goals.create', {
+      name: 'خرید ماشین',
+      target_amount: 50_000_000,
+      current_amount: 10_000_000,
+      account_id: a.id,
+      target_date: '2026-12-31',
+    });
+    assert.equal(goal.name, 'خرید ماشین');
+    assert.equal(goal.target_amount, 50_000_000);
+    assert.equal(goal.current_amount, 10_000_000);
+    assert.equal(goal.account_id, a.id);
+    assert.equal(goal.target_date, '2026-12-31');
+
+    // List goals
+    const list = await op<SavingsGoal[]>('goals.list');
+    assert.equal(list.length, 1);
+    assert.equal(list[0].id, goal.id);
+
+    // Update the goal
+    await op('goals.update', {
+      id: goal.id, name: 'خرید ماشین جدید',
+      target_amount: 60_000_000, current_amount: 15_000_000,
+      account_id: a.id, target_date: '2027-01-31',
+    });
+    const updated = await op<SavingsGoal[]>('goals.list');
+    assert.equal(updated[0].name, 'خرید ماشین جدید');
+    assert.equal(updated[0].target_amount, 60_000_000);
+    assert.equal(updated[0].current_amount, 15_000_000);
+
+    // Delete the goal
+    await op('goals.delete', { id: goal.id });
+    const after = await op<SavingsGoal[]>('goals.list');
+    assert.equal(after.length, 0);
+  });
+
+  it('rejects current amount exceeding target', async () => {
+    await assert.rejects(
+      () => op('goals.create', {
+        name: 'هدف نامعتبر',
+        target_amount: 1_000_000,
+        current_amount: 2_000_000,
+      }),
+      /بیش از/,
+    );
+  });
+});
+
+describe('net worth trend', () => {
+  it('computes running total balance across all accounts', async () => {
+    const a = await account('اصلی', 100_000);
+    const b = await account('دوم', 50_000);
+    const cats = await op<Category[]>('categories.list');
+    const inc = cats.find((c) => c.type === 'income')!;
+    const exp = cats.find((c) => c.type === 'expense')!;
+
+    // Initial: 100_000 Tomans = 1_000_000 Rial, 50_000 Tomans = 500_000 Rial → 1_500_000 total
+    const trend = await op<NetWorthPoint[]>('networth.trend');
+    assert.ok(trend.length > 0);
+    const first = trend[trend.length - 1];
+    assert.equal(first.balance, 1_500_000);
+
+    // Add income of 20_000 Tomans = 200_000 Rials → total 1_700_000
+    await tx('income', 20_000, a.id, inc.id, '2025-01-15');
+    const trend2 = await op<NetWorthPoint[]>('networth.trend');
+    const latest = trend2[trend2.length - 1];
+    assert.equal(latest.balance, 1_700_000);
+
+    // Add expense of 5_000 Tomans = 50_000 Rials → total 1_650_000
+    await tx('expense', 5_000, a.id, exp.id, '2025-01-20');
+    const trend3 = await op<NetWorthPoint[]>('networth.trend');
+    assert.equal(trend3[trend3.length - 1].balance, 1_650_000);
+  });
+
+  it('filters net worth by date range', async () => {
+    const a = await account('اصلی', 100_000);
+    const cats = await op<Category[]>('categories.list');
+    const inc = cats.find((c) => c.type === 'income')!;
+    await tx('income', 10_000, a.id, inc.id, '2025-06-01');
+
+    const full = await op<NetWorthPoint[]>('networth.trend');
+    const limited = await op<NetWorthPoint[]>('networth.trend', { from: '2025-07-01', to: '2025-12-31' });
+    // After July, the income from June shouldn't add to the running balance at the start
+    assert.ok(limited.length > 0);
+    assert.ok(limited.every((p) => p.date >= '2025-07-01' && p.date <= '2025-12-31'));
+  });
+});
+
+describe('daily spending', () => {
+  it('returns daily expenses grouped by date', async () => {
+    const a = await account('اصلی', 100_000);
+    const cats = await op<Category[]>('categories.list', { type: 'expense' });
+    const food = cats.find((c) => c.name === 'خوراک')!;
+    const transport = cats.find((c) => c.name === 'حمل‌ونقل')!;
+
+    await tx('expense', 10_000, a.id, food.id, '2025-03-10');
+    await tx('expense', 5_000, a.id, transport.id, '2025-03-10');
+    await tx('expense', 20_000, a.id, food.id, '2025-03-11');
+
+    const daily = await op<DailySpending[]>('spending.daily');
+    assert.equal(daily.length, 2);
+    const mar10 = daily.find((d) => d.date === '2025-03-10')!;
+    // tx() multiplies Tomans by 10 → 10_000 Tomans = 100_000 Rials, 5_000 Tomans = 50_000 Rials
+    assert.equal(mar10.amount, 150_000);
+    const mar11 = daily.find((d) => d.date === '2025-03-11')!;
+    assert.equal(mar11.amount, 200_000);
+  });
+
+  it('filters daily spending by date range', async () => {
+    const a = await account('اصلی', 100_000);
+    const cats = await op<Category[]>('categories.list', { type: 'expense' });
+    const food = cats.find((c) => c.name === 'خوراک')!;
+    await tx('expense', 10_000, a.id, food.id, '2025-01-10');
+    await tx('expense', 20_000, a.id, food.id, '2025-02-10');
+
+    const limited = await op<DailySpending[]>('spending.daily', { from: '2025-02-01', to: '2025-02-28' });
+    assert.equal(limited.length, 1);
+    assert.equal(limited[0].date, '2025-02-10');
+    assert.equal(limited[0].amount, 200_000);
   });
 });

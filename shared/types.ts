@@ -84,6 +84,24 @@ export interface CategorySlice {
   percent: number;
 }
 
+/* ------------------------------------------------------------------ */
+/* net worth trend                                                     */
+/* ------------------------------------------------------------------ */
+
+export interface NetWorthPoint {
+  date: string; // YYYY-MM-DD
+  balance: number; // integer Rial, total across all accounts
+}
+
+/* ------------------------------------------------------------------ */
+/* daily spending                                                       */
+/* ------------------------------------------------------------------ */
+
+export interface DailySpending {
+  date: string; // YYYY-MM-DD
+  amount: number; // integer Rial, expenses only
+}
+
 export interface DashboardData {
   totalBalance: number;
   totalIncome: number;
@@ -151,6 +169,56 @@ export interface ListTransactionsPayload extends DateRange {
   offset?: number;
 }
 
+/* ------------------------------------------------------------------ */
+/* monthly budgets                                                     */
+/* ------------------------------------------------------------------ */
+
+export interface MonthlyBudget {
+  id: number;
+  category_id: number;
+  month: string; // YYYY-MM (Jalali)
+  amount: number; // integer Rial, the planned spending limit
+  created_at: string;
+  updated_at: string;
+  category_name?: string;
+  category_color?: string;
+  spent?: number; // integer Rial, actual spending in that month (computed)
+}
+
+export interface MonthlyBudgetInput {
+  id?: number;
+  category_id: number;
+  month: string; // YYYY-MM (Jalali)
+  amount: number; // Rial, positive
+}
+
+/* ------------------------------------------------------------------ */
+/* savings goals                                                       */
+/* ------------------------------------------------------------------ */
+
+export interface SavingsGoal {
+  id: number;
+  name: string;
+  target_amount: number; // integer Rial
+  current_amount: number; // integer Rial
+  account_id?: number;
+  target_date?: string; // YYYY-MM-DD
+  created_at: string;
+  updated_at: string;
+  archived: boolean;
+  account_name?: string;
+}
+
+export interface SavingsGoalInput {
+  id?: number;
+  name: string;
+  target_amount: number; // Rial, positive
+  current_amount?: number; // Rial, default 0
+  account_id?: number;
+  target_date?: string;
+  archived?: boolean;
+}
+
 export interface ListResult<T> {
   rows: T[];
   total: number;
@@ -181,6 +249,16 @@ export type OperationName =
   | 'transfers.delete'
   | 'dashboard.summary'
   | 'reports.summary'
+  | 'networth.trend'
+  | 'spending.daily'
+  | 'budgets.list'
+  | 'budgets.create'
+  | 'budgets.update'
+  | 'budgets.delete'
+  | 'goals.list'
+  | 'goals.create'
+  | 'goals.update'
+  | 'goals.delete'
   | 'data.backup'
   | 'data.selectBackup'
   | 'data.restore'

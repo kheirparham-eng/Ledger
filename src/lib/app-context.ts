@@ -6,6 +6,8 @@ export type ModalState =
   | { kind: 'transfer'; id?: number }
   | { kind: 'account'; id?: number }
   | { kind: 'category'; id?: number; presetType?: TxType }
+  | { kind: 'budget'; id?: number; month?: string }
+  | { kind: 'goal'; id?: number }
   | null;
 
 export interface AppContextValue {

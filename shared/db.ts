@@ -21,8 +21,14 @@ import type {
   DateRange,
   ListTransactionsPayload,
   MonthPoint,
+  MonthlyBudget,
+  MonthlyBudgetInput,
+  NetWorthPoint,
   OperationName,
   ReportData,
+  DailySpending,
+  SavingsGoal,
+  SavingsGoalInput,
   Transaction,
   TransactionInput,
   Transfer,
@@ -30,7 +36,7 @@ import type {
   TxType,
 } from './types';
 
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 const MAX_RIAL = 9_000_000_000_000_000; // safely below Number.MAX_SAFE_INTEGER
 const DB_HEADER = 'SQLite format 3\u0000';
 
@@ -118,6 +124,14 @@ function asColor(value: unknown): string {
 
 function asRange(payload: DateRange): { from?: string; to?: string } {
   return { from: optionalDate(payload.from, 'تاریخ شروع'), to: optionalDate(payload.to, 'تاریخ پایان') };
+}
+
+function asMonth(value: unknown, name: string): string {
+  const s = asString(value ?? '', name);
+  if (!/^\d{4}-\d{2}$/.test(s)) fail(`«${name}» نامعتبر است.`);
+  const [, m] = s.split('-').map(Number);
+  if (m < 1 || m > 12) fail(`«${name}» نامعتبر است.`);
+  return s;
 }
 
 /* ------------------------------------------------------------------ */
@@ -292,6 +306,35 @@ export async function initLedger(filePath: string, wasmPath?: string): Promise<v
     run('PRAGMA user_version = 1');
     persist();
   }
+
+  // Version 2: monthly budgets and savings goals.
+  if (version < 2) {
+    run(`CREATE TABLE IF NOT EXISTS monthly_budgets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+      month TEXT NOT NULL CHECK (month GLOB '????-??'),
+      amount INTEGER NOT NULL CHECK (amount > 0),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(category_id, month)
+    )`);
+    run(`CREATE TABLE IF NOT EXISTS savings_goals (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      target_amount INTEGER NOT NULL CHECK (target_amount > 0),
+      current_amount INTEGER NOT NULL DEFAULT 0 CHECK (current_amount >= 0),
+      account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+      target_date TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      archived INTEGER NOT NULL DEFAULT 0
+    )`);
+    run('CREATE INDEX IF NOT EXISTS idx_budget_month ON monthly_budgets(month)');
+    run('CREATE INDEX IF NOT EXISTS idx_budget_category ON monthly_budgets(category_id)');
+    run('CREATE INDEX IF NOT EXISTS idx_goal_archived ON savings_goals(archived)');
+    run('PRAGMA user_version = 2');
+    persist();
+  }
   // Future schema versions are migrated here, one step at a time, without
   // touching existing user data.
 }
@@ -390,6 +433,35 @@ function mapCategory(row: Record<string, any>): Category {
     color: row.color,
     is_default: Boolean(row.is_default),
     ...(count === undefined ? {} : { usage_count: Number(count) }),
+  };
+}
+
+function mapMonthlyBudget(row: Record<string, any>): MonthlyBudget {
+  return {
+    id: Number(row.id),
+    category_id: Number(row.category_id),
+    month: row.month,
+    amount: Number(row.amount),
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    ...(row.category_name === undefined ? {} : { category_name: row.category_name }),
+    ...(row.category_color === undefined ? {} : { category_color: row.category_color }),
+    ...(row.spent === undefined ? {} : { spent: Number(row.spent) }),
+  };
+}
+
+function mapSavingsGoal(row: Record<string, any>): SavingsGoal {
+  return {
+    id: Number(row.id),
+    name: row.name,
+    target_amount: Number(row.target_amount),
+    current_amount: Number(row.current_amount),
+    ...(row.account_id === undefined ? {} : { account_id: Number(row.account_id) }),
+    ...(row.target_date === undefined ? {} : { target_date: row.target_date }),
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    archived: Boolean(row.archived),
+    ...(row.account_name === undefined ? {} : { account_name: row.account_name }),
   };
 }
 
@@ -595,6 +667,142 @@ function deleteCategory(idValue: unknown, reassignTo?: unknown): { id: number; r
     }
     run('DELETE FROM categories WHERE id = ?', [id]);
     return { id, reassigned: 0 };
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* monthly budgets                                                     */
+/* ------------------------------------------------------------------ */
+
+function listMonthlyBudgets(month?: string): MonthlyBudget[] {
+  // Compute actual spending per category per month from transactions.
+  const spentByMonthCat = new Map<string, Map<number, bigint>>();
+  for (const t of all('SELECT id, account_id, type, amount, date, category_id FROM transactions WHERE type = ?', ['expense'])) {
+    const key = monthKey(t.date);
+    if (!spentByMonthCat.has(key)) spentByMonthCat.set(key, new Map());
+    const catMap = spentByMonthCat.get(key)!;
+    const catId = Number(t.category_id);
+    catMap.set(catId, (catMap.get(catId) ?? 0n) + BigInt(t.amount));
+  }
+
+  let sql = `SELECT b.*, c.name AS category_name, c.color AS category_color
+    FROM monthly_budgets b
+    JOIN categories c ON c.id = b.category_id`;
+  const params: unknown[] = [];
+  if (month) { sql += ' WHERE b.month = ?'; params.push(month); }
+  sql += ' ORDER BY b.month DESC, b.id DESC';
+
+  return all(sql, params).map((r) => {
+    const spentMap = spentByMonthCat.get(r.month);
+    const spent = spentMap?.get(Number(r.category_id));
+    return {
+      ...mapMonthlyBudget(r),
+      spent: spent === undefined ? 0 : num(spent),
+    };
+  });
+}
+
+function createMonthlyBudget(p: MonthlyBudgetInput): MonthlyBudget {
+  return transactional(() => {
+    const categoryId = asId(p.category_id, 'دسته‌بندی');
+    const month = asMonth(p.month, 'ماه');
+    const amount = asAmount(p.amount, 'مبلغ');
+    requireCategory(categoryId, 'expense');
+    if (one('SELECT id FROM monthly_budgets WHERE category_id = ? AND month = ?', [categoryId, month])) {
+      fail('برای این دسته‌بندی در این ماه قبلاً بودجه تعریف شده است.', 'DUPLICATE');
+    }
+    const now = new Date().toISOString();
+    run(`INSERT INTO monthly_budgets (category_id, month, amount, created_at, updated_at)
+         VALUES (?,?,?,?,?)`, [categoryId, month, amount, now, now]);
+    const id = Number(one('SELECT last_insert_rowid() AS id')?.id);
+    return listMonthlyBudgets(month).find((b) => b.id === id)!;
+  });
+}
+
+function updateMonthlyBudget(p: MonthlyBudgetInput): MonthlyBudget {
+  return transactional(() => {
+    const id = asId(p.id, 'بودجه');
+    const row = one('SELECT * FROM monthly_budgets WHERE id = ?', [id]);
+    if (!row) fail('بودجه یافت نشد.', 'NOT_FOUND');
+    const categoryId = asId(p.category_id, 'دسته‌بندی');
+    const month = asMonth(p.month, 'ماه');
+    const amount = asAmount(p.amount, 'مبلغ');
+    requireCategory(categoryId, 'expense');
+    if (one('SELECT id FROM monthly_budgets WHERE category_id = ? AND month = ? AND id <> ?', [categoryId, month, id])) {
+      fail('برای این دسته‌بندی در این ماه قبلاً بودجه تعریف شده است.', 'DUPLICATE');
+    }
+    const now = new Date().toISOString();
+    run(`UPDATE monthly_budgets SET category_id = ?, month = ?, amount = ?, updated_at = ? WHERE id = ?`,
+      [categoryId, month, amount, now, id]);
+    return listMonthlyBudgets(month).find((b) => b.id === id)!;
+  });
+}
+
+function deleteMonthlyBudget(idValue: unknown): { id: number } {
+  return transactional(() => {
+    const id = asId(idValue, 'بودجه');
+    if (!one('SELECT id FROM monthly_budgets WHERE id = ?', [id])) fail('بودجه یافت نشد.', 'NOT_FOUND');
+    run('DELETE FROM monthly_budgets WHERE id = ?', [id]);
+    return { id };
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* savings goals                                                       */
+/* ------------------------------------------------------------------ */
+
+function listSavingsGoals(includeArchived = false): SavingsGoal[] {
+  let sql = `SELECT g.*, a.name AS account_name
+    FROM savings_goals g
+    LEFT JOIN accounts a ON a.id = g.account_id`;
+  const params: unknown[] = [];
+  if (!includeArchived) { sql += ' WHERE g.archived = 0'; }
+  sql += ' ORDER BY g.archived ASC, g.id DESC';
+  return all(sql, params).map(mapSavingsGoal);
+}
+
+function createSavingsGoal(p: SavingsGoalInput): SavingsGoal {
+  return transactional(() => {
+    const name = requiredString(p.name, 'نام هدف پس‌انداز', 100);
+    const target = asAmount(p.target_amount, 'مبلغ هدف');
+    const current = p.current_amount === undefined || p.current_amount === null ? 0 : asAmount(p.current_amount, 'مبلغ فعلی', true);
+    if (current > target) fail('مبلغ فعلی نمی‌تواند بیش از هدف باشد.');
+    const accountId = p.account_id === undefined || p.account_id === null ? undefined : asId(p.account_id, 'حساب');
+    if (accountId !== undefined) requireAccount(accountId, true);
+    const targetDate = optionalDate(p.target_date, 'تاریخ هدف');
+    const now = new Date().toISOString();
+    run(`INSERT INTO savings_goals (name, target_amount, current_amount, account_id, target_date, created_at, updated_at, archived)
+         VALUES (?,?,?,?,?,?,?,0)`, [name, target, current, accountId ?? null, targetDate ?? null, now, now]);
+    const id = Number(one('SELECT last_insert_rowid() AS id')?.id);
+    return listSavingsGoals(true).find((g) => g.id === id)!;
+  });
+}
+
+function updateSavingsGoal(p: SavingsGoalInput): SavingsGoal {
+  return transactional(() => {
+    const id = asId(p.id, 'هدف');
+    const row = one('SELECT * FROM savings_goals WHERE id = ?', [id]);
+    if (!row) fail('هدف یافت نشد.', 'NOT_FOUND');
+    const name = requiredString(p.name, 'نام هدف پس‌انداز', 100);
+    const target = asAmount(p.target_amount, 'مبلغ هدف');
+    const current = p.current_amount === undefined || p.current_amount === null ? Number(row.current_amount) : asAmount(p.current_amount, 'مبلغ فعلی', true);
+    if (current > target) fail('مبلغ فعلی نمی‌تواند بیش از هدف باشد.');
+    const accountId = p.account_id === undefined || p.account_id === null ? undefined : asId(p.account_id, 'حساب');
+    if (accountId !== undefined) requireAccount(accountId, true);
+    const targetDate = optionalDate(p.target_date, 'تاریخ هدف');
+    const now = new Date().toISOString();
+    run(`UPDATE savings_goals SET name = ?, target_amount = ?, current_amount = ?, account_id = ?, target_date = ?, updated_at = ? WHERE id = ?`,
+      [name, target, current, accountId ?? null, targetDate ?? null, now, id]);
+    return listSavingsGoals(true).find((g) => g.id === id)!;
+  });
+}
+
+function deleteSavingsGoal(idValue: unknown): { id: number } {
+  return transactional(() => {
+    const id = asId(idValue, 'هدف');
+    if (!one('SELECT id FROM savings_goals WHERE id = ?', [id])) fail('هدف یافت نشد.', 'NOT_FOUND');
+    run('DELETE FROM savings_goals WHERE id = ?', [id]);
+    return { id };
   });
 }
 
@@ -882,6 +1090,86 @@ function reports(rangeInput: DateRange): ReportData {
 }
 
 /* ------------------------------------------------------------------ */
+/* net worth trend                                                     */
+/* ------------------------------------------------------------------ */
+
+function networthTrend(rangeInput: DateRange): NetWorthPoint[] {
+  const range = asRange(rangeInput);
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (range.from) { where.push('date >= ?'); params.push(range.from); }
+  if (range.to) { where.push('date <= ?'); params.push(range.to); }
+  const clause = where.length ? ` WHERE ${where.join(' AND ')}` : '';
+
+  // Start from each account's initial balance on its creation date.
+  const events: Array<{ date: string; delta: bigint }> = [];
+  for (const a of all('SELECT id, initial_balance, created_at FROM accounts')) {
+    events.push({ date: a.created_at, delta: BigInt(a.initial_balance) });
+  }
+  for (const t of all(`SELECT date, amount, type FROM transactions${clause}`, params)) {
+    const delta = t.type === 'income' ? BigInt(t.amount) : -BigInt(t.amount);
+    events.push({ date: t.date, delta });
+  }
+  // Transfers net to zero across all accounts, so they don't change total net worth.
+
+  // Aggregate by date.
+  const byDate = new Map<string, bigint>();
+  for (const e of events) {
+    byDate.set(e.date, (byDate.get(e.date) ?? 0n) + e.delta);
+  }
+
+  // Build running balance day by day across the full range.
+  const points: NetWorthPoint[] = [];
+  let running = 0n;
+  // Initialize running from all events before range.from.
+  if (range.from) {
+    for (const [d, delta] of byDate) {
+      if (d < range.from) running += delta;
+    }
+  } else {
+    // No range: start from zero, apply all events in order.
+    running = 0n;
+  }
+
+  const sortedDates = [...byDate.keys()].sort();
+  const dateSet = new Set(sortedDates);
+  // If no range, walk all event dates. If range, walk every calendar day in range.
+  const walkDates: string[] = [];
+  if (range.from && range.to) {
+    let d = new Date(range.from);
+    const end = new Date(range.to);
+    while (d <= end) {
+      walkDates.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`);
+      d = new Date(d.getTime() + 86400000);
+    }
+  } else {
+    walkDates.push(...sortedDates);
+  }
+
+  for (const d of walkDates) {
+    if (dateSet.has(d)) running += byDate.get(d)!;
+    points.push({ date: d, balance: num(running) });
+  }
+
+  return points;
+}
+
+/* ------------------------------------------------------------------ */
+/* daily spending                                                       */
+/* ------------------------------------------------------------------ */
+
+function spendingDaily(rangeInput: DateRange): DailySpending[] {
+  const range = asRange(rangeInput);
+  const whereParts: string[] = ["type = 'expense'"];
+  const params: unknown[] = [];
+  if (range.from) { whereParts.push('date >= ?'); params.push(range.from); }
+  if (range.to) { whereParts.push('date <= ?'); params.push(range.to); }
+  const clause = ` WHERE ${whereParts.join(' AND ')}`;
+  const rows = all(`SELECT date, SUM(amount) AS amount FROM transactions${clause} GROUP BY date ORDER BY date`, params);
+  return rows.map((r) => ({ date: r.date, amount: Number(r.amount) }));
+}
+
+/* ------------------------------------------------------------------ */
 /* backup / restore / csv                                              */
 /* ------------------------------------------------------------------ */
 
@@ -1037,7 +1325,11 @@ const ALLOWED: Set<string> = new Set<OperationName>([
   'categories.list', 'categories.create', 'categories.update', 'categories.delete',
   'transactions.list', 'transactions.get', 'transactions.create', 'transactions.update', 'transactions.delete',
   'transfers.list', 'transfers.get', 'transfers.create', 'transfers.update', 'transfers.delete',
-  'dashboard.summary', 'reports.summary', 'data.backup', 'data.selectBackup', 'data.restore', 'data.exportCsv',
+  'dashboard.summary', 'reports.summary',
+  'networth.trend', 'spending.daily',
+  'budgets.list', 'budgets.create', 'budgets.update', 'budgets.delete',
+  'goals.list', 'goals.create', 'goals.update', 'goals.delete',
+  'data.backup', 'data.selectBackup', 'data.restore', 'data.exportCsv',
 ]);
 
 type SettingsUpdate = Partial<Pick<AppSettings, 'display_unit' | 'theme' | 'show_separators' | 'first_run_complete'>>;
@@ -1097,6 +1389,16 @@ export function executeOperation(name: string, payload: any = {}): Promise<any> 
       case 'transfers.delete': result = deleteTransfer(payload.id); break;
       case 'dashboard.summary': result = summary(payload ?? {}); break;
       case 'reports.summary': result = reports(payload ?? {}); break;
+      case 'networth.trend': result = networthTrend(payload ?? {}); break;
+      case 'spending.daily': result = spendingDaily(payload ?? {}); break;
+      case 'budgets.list': result = listMonthlyBudgets(payload?.month); break;
+      case 'budgets.create': result = createMonthlyBudget(payload); break;
+      case 'budgets.update': result = updateMonthlyBudget(payload); break;
+      case 'budgets.delete': result = deleteMonthlyBudget(payload.id); break;
+      case 'goals.list': result = listSavingsGoals(payload?.include_archived); break;
+      case 'goals.create': result = createSavingsGoal(payload); break;
+      case 'goals.update': result = updateSavingsGoal(payload); break;
+      case 'goals.delete': result = deleteSavingsGoal(payload.id); break;
       case 'data.backup': result = { path: backup(payload?.path) }; break;
       case 'data.selectBackup': {
         const selected = requiredString(payload?.path, 'مسیر فایل پشتیبان', 1000);

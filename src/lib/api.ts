@@ -25,7 +25,13 @@ export const isElectron = typeof window !== 'undefined' && Boolean(window.ledger
 
 export async function api<T = any>(operation: OperationName, payload?: unknown): Promise<T> {
   if (isElectron && window.ledgerAPI) {
-    return window.ledgerAPI.invoke(operation, payload) as Promise<T>;
+    try {
+      return await window.ledgerAPI.invoke(operation, payload) as T;
+    } catch (error: any) {
+      // A dismissed save/open dialog must look the same in Electron and dev.
+      if (error?.code === 'CANCELED') throw new CanceledError();
+      throw error;
+    }
   }
   const response = await fetch('/__ledger_api', {
     method: 'POST',

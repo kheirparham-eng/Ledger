@@ -20,7 +20,13 @@ const bridge = {
   async invoke(operation: string, payload?: unknown): Promise<any> {
     if (!allowed.has(operation)) throw new Error('عملیات نامعتبر است.');
     const result: IpcResult = await ipcRenderer.invoke('ledger:operation', operation, payload ?? {});
-    if ('canceled' in result) return { canceled: true };
+    if ('canceled' in result) {
+      // The user dismissed a save/open dialog. Surface it as a real error so
+      // callers cannot mistake "cancelled" for "saved to undefined".
+      const error = new Error('عملیات توسط کاربر لغو شد.') as Error & { code?: string };
+      error.code = 'CANCELED';
+      throw error;
+    }
     if (!result.ok) {
       const error = new Error(result.error.message) as Error & { code?: string };
       error.code = result.error.code;

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { jalaaliMonthLength, toGregorian } from 'jalaali-js';
-import { formatDate, isoToJalali, jalaliToIso, PERSIAN_MONTHS, toPersianDigits, WEEKDAYS } from '../lib/format';
+import { formatDate, isoToJalali, jalaliToIso, normalizeMoneyDigits, PERSIAN_MONTHS, toPersianDigits, todayIso, WEEKDAYS } from '../lib/format';
 import { Icon } from './Icon';
 
 export function Field({ label, hint, error, required, children }: {
@@ -36,7 +36,15 @@ export function Select<T extends string | number>({ value, onChange, options, pl
 }) {
   return (
     <div className="select-wrap">
-      <select className="input select" value={value} onChange={(e) => onChange(e.target.value as T | '')}>
+      <select className="input select" value={value}
+        onChange={(e) => {
+          const raw = e.target.value;
+          if (raw === '') { onChange('' as T | ''); return; }
+          // `select` always yields a string; hand back the option's own value so
+          // number-typed ids stay numbers (otherwise `7 === '7'` fails upstream).
+          const match = options.find((o) => String(o.value) === raw);
+          onChange(match ? match.value : (raw as unknown as T));
+        }}>
         {placeholder && <option value="">{placeholder}</option>}
         {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
       </select>
@@ -45,14 +53,24 @@ export function Select<T extends string | number>({ value, onChange, options, pl
   );
 }
 
+/** Numeric amount entry: always left-to-right, digits only. */
 export function MoneyInput({ value, onChange, placeholder = '۰' }: {
   value: string; onChange: (value: string) => void; placeholder?: string;
 }) {
   return (
     <div className="money-input">
+      <input
+        className="input money-field"
+        dir="ltr"
+        type="text"
+        inputMode="decimal"
+        autoComplete="off"
+        spellCheck={false}
+        value={normalizeMoneyDigits(value)}
+        placeholder={placeholder}
+        onChange={(e) => onChange(normalizeMoneyDigits(e.target.value))}
+      />
       <span className="money-unit">تومان</span>
-      <input className="input money-field" inputMode="decimal" value={value} placeholder={placeholder}
-        onChange={(e) => onChange(e.target.value)} />
     </div>
   );
 }
@@ -64,7 +82,7 @@ export function DatePicker({ value, onChange, label, placeholder = 'انتخاب
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const initial = useMemo(() => {
-    const j = value ? isoToJalali(value) : isoToJalali(new Date().toISOString().slice(0, 10));
+    const j = value ? isoToJalali(value) : isoToJalali(todayIso());
     return { jy: j.jy, jm: j.jm };
   }, [value]);
   const [view, setView] = useState(initial);
@@ -83,7 +101,7 @@ export function DatePicker({ value, onChange, label, placeholder = 'انتخاب
   const g = toGregorian(view.jy, view.jm, 1);
   const firstWeekday = (new Date(g.gy, g.gm - 1, g.gd).getDay() + 1) % 7;
   const cells: Array<number | null> = [...Array(firstWeekday).fill(null), ...Array.from({ length: days }, (_, i) => i + 1)];
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const today = todayIso();
 
   const move = (delta: number) => {
     let jm = view.jm + delta;
@@ -117,7 +135,7 @@ export function DatePicker({ value, onChange, label, placeholder = 'انتخاب
               const disabled = (min && iso < min) || (max && iso > max);
               return (
                 <button type="button" key={iso} disabled={Boolean(disabled)}
-                  className={`cal-day ${iso === value ? 'selected' : ''} ${iso === todayIso ? 'today' : ''}`}
+                  className={`cal-day ${iso === value ? 'selected' : ''} ${iso === today ? 'today' : ''}`}
                   onClick={() => { onChange(iso); setOpen(false); }}>
                   {toPersianDigits(day)}
                 </button>
@@ -125,7 +143,7 @@ export function DatePicker({ value, onChange, label, placeholder = 'انتخاب
             })}
           </div>
           <div className="calendar-foot">
-            <button type="button" className="link-button" onClick={() => { onChange(todayIso); setOpen(false); }}>امروز</button>
+            <button type="button" className="link-button" onClick={() => { onChange(today); setOpen(false); }}>امروز</button>
             {value && <button type="button" className="link-button muted" onClick={() => { onChange(''); setOpen(false); }}>پاک کردن</button>}
           </div>
         </div>

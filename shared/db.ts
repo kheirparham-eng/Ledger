@@ -148,38 +148,53 @@ function run(sql: string, params: unknown[] = []) {
   ensureDb().run(sql, params as any);
 }
 
-function persist() {
-  const database = ensureDb();
-  fs.mkdirSync(path.dirname(dbFilePath), { recursive: true });
-  const bytes = database.export();
-  const tmp = `${dbFilePath}.tmp`;
+/** Writes the database bytes to disk: temp file first, then rename. */
+function writeDatabaseFile(filePath: string, bytes: Uint8Array): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp`;
   try {
     fs.writeFileSync(tmp, Buffer.from(bytes));
-    fs.renameSync(tmp, dbFilePath);
+    fs.renameSync(tmp, filePath);
   } catch {
     // Some Windows configurations refuse an atomic rename over an open file.
-    fs.writeFileSync(dbFilePath, Buffer.from(bytes));
+    fs.writeFileSync(filePath, Buffer.from(bytes));
     if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
   }
 }
 
-function transactional<T>(fn: () => T): T {
-  run('BEGIN TRANSACTION');
-  try {
-    const result = fn();
-    run('COMMIT');
-    persist();
-    return result;
-  } catch (error) {
-    try { run('ROLLBACK'); } catch { /* ignore rollback failure */ }
-    throw error;
-  }
+function persist() {
+  writeDatabaseFile(dbFilePath, ensureDb().export());
 }
 
+function transactional<T>(fn: () => T): T {
+  run('BEGIN TRANSACTION');
+  let result: T;
+  try {
+    result = fn();
+    run('COMMIT');
+  } catch (error) {
+    // Only roll back if the transaction is still open — a failure that happened
+    // after COMMIT must not be reported as a rollback-able error.
+    try { run('ROLLBACK'); } catch { /* already committed or nothing to undo */ }
+    throw error;
+  }
+  try {
+    persist();
+  } catch {
+    // The change is already committed. Report it honestly instead of letting the
+    // caller assume nothing was saved and retry (which would duplicate records).
+    fail('تغییرات ثبت شد اما نوشتن پایگاه داده روی دیسک ناموفق بود. فضای دیسک را بررسی کنید و این عملیات را دوباره انجام ندهید.', 'PERSIST_FAILED');
+  }
+  return result;
+}
+/** Quotes a CSV cell and neutralises spreadsheet formula injection
+ *  (leading `=`, `+`, `-`, `@`, TAB or CR). Plain numbers are left alone so they
+ *  stay numeric in Excel/Sheets; everything else gets a leading apostrophe. */
 function esc(value: unknown): string {
   if (value === null || value === undefined) return '';
-  const s = String(value).replace(/"/g, '""');
-  return `"${s}"`;
+  let s = String(value);
+  if (/^[=+\-@\t\r]/.test(s) && !/^[+-]?\d+(\.\d+)?$/.test(s)) s = `'${s}`;
+  return `"${s.replace(/"/g, '""')}"`;
 }
 
 /* ------------------------------------------------------------------ */
@@ -287,8 +302,13 @@ export function closeLedger(): void {
   }
 }
 
+/** Local calendar date as YYYY-MM-DD.
+ *  `toISOString()` is UTC, which would date new records "yesterday" between
+ *  midnight and the UTC offset (00:00–03:30 for Iran). */
 function todayIso(): string {
-  return new Date().toISOString().slice(0, 10);
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 }
 
 /* ------------------------------------------------------------------ */
@@ -477,7 +497,9 @@ function archiveAccount(idValue: unknown, archived: unknown): Account {
   return transactional(() => {
     const id = asId(idValue, 'حساب');
     requireAccount(id, true);
-    run('UPDATE accounts SET archived = ? WHERE id = ?', [archived ? 1 : 0, id]);
+    // Strict boolean check: a truthy string like "false" must not archive.
+    const flag = archived === true || archived === 1;
+    run('UPDATE accounts SET archived = ? WHERE id = ?', [flag ? 1 : 0, id]);
     return listAccounts().find((a) => a.id === id)!;
   });
 }
@@ -672,14 +694,18 @@ function deleteTransaction(idValue: unknown): { id: number } {
 /* transfers                                                           */
 /* ------------------------------------------------------------------ */
 
-function listTransfers(p: DateRange = {}): Transfer[] {
+function listTransfers(p: DateRange & { limit?: number; offset?: number } = {}): { rows: Transfer[]; total: number } {
   const range = asRange(p);
   const where: string[] = [];
   const params: unknown[] = [];
   if (range.from) { where.push('r.date >= ?'); params.push(range.from); }
   if (range.to) { where.push('r.date <= ?'); params.push(range.to); }
   const clause = where.length ? ` WHERE ${where.join(' AND ')}` : '';
-  return all(`${TRANSFER_SELECT}${clause} ORDER BY r.date DESC, r.id DESC LIMIT 1000`, params).map(mapTransfer);
+  const total = Number(one(`SELECT COUNT(*) AS c FROM transfers r${clause}`, params)?.c ?? 0);
+  const limit = p.limit === undefined ? 1000 : Math.min(Math.max(Math.trunc(Number(p.limit)) || 0, 1), 5000);
+  const offset = Math.max(Math.trunc(Number(p.offset)) || 0, 0);
+  const rows = all(`${TRANSFER_SELECT}${clause} ORDER BY r.date DESC, r.id DESC LIMIT ? OFFSET ?`, [...params, limit, offset]);
+  return { rows: rows.map(mapTransfer), total };
 }
 
 function getTransfer(idValue: unknown): Transfer | null {
@@ -697,12 +723,12 @@ function validateTransfer(p: TransferInput, excludeId?: number) {
   if (from === to) fail('حساب مبدأ و مقصد باید متفاوت باشند.');
   requireAccount(from, Boolean(excludeId));
   requireAccount(to, Boolean(excludeId));
+  // `computeBalances(undefined, excludeId)` already omits the transfer being
+  // edited, so its result IS the balance the account will have once this
+  // transfer is applied. Adding the old amount back here would let an update
+  // overdraw the source account by exactly the previous amount.
   const balances = computeBalances(undefined, excludeId);
-  let available = balances.get(from) ?? 0n;
-  if (excludeId) {
-    const old = one('SELECT amount, from_account_id FROM transfers WHERE id = ?', [excludeId]);
-    if (old && Number(old.from_account_id) === from) available += BigInt(old.amount);
-  }
+  const available = balances.get(from) ?? 0n;
   if (available - BigInt(amount) < 0n) fail('موجودی حساب مبدأ کافی نیست.', 'INSUFFICIENT_FUNDS');
   return { amount, from, to, date, note };
 }
@@ -742,8 +768,13 @@ function deleteTransfer(idValue: unknown): { id: number } {
 /* dashboard & reports                                                 */
 /* ------------------------------------------------------------------ */
 
+/** Buckets a date by its Jalali (Shamsi) month.
+ *  A Gregorian month straddles two Persian months, so bucketing by
+ *  `date.slice(0, 7)` mixed and mislabelled the data in every monthly chart. */
 function monthKey(date: string): string {
-  return date.slice(0, 7);
+  const [y, m, d] = date.split('-').map(Number);
+  const j = toJalaali(y, m, d);
+  return `${j.jy}-${String(j.jm).padStart(2, '0')}`;
 }
 
 function buildMonthly(rows: Record<string, any>[]): MonthPoint[] {
@@ -842,14 +873,50 @@ function reports(rangeInput: DateRange): ReportData {
 /* backup / restore / csv                                              */
 /* ------------------------------------------------------------------ */
 
+/** Local timestamp for generated file names. UTC would be a day behind, and a
+ *  date-only name silently overwrites a second backup taken the same day. */
+function fileStamp(): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+}
+
 function backup(targetPath?: string): string {
   ensureDb();
-  const stamp = new Date().toISOString().slice(0, 10);
-  const target = targetPath || path.join(path.dirname(dbFilePath), 'backups', `ledger-backup-${stamp}.sqlite`);
+  const target = targetPath || path.join(path.dirname(dbFilePath), 'backups', `ledger-backup-${fileStamp()}.sqlite`);
   fs.mkdirSync(path.dirname(target), { recursive: true });
   persist();
   fs.copyFileSync(dbFilePath, target);
   return target;
+}
+
+/** Tables and columns a valid Ledger backup must contain. Checking only that
+ *  tables with the right *names* exist would accept any SQLite file and then
+ *  break every write (e.g. a backup missing the `note` column). */
+const REQUIRED_COLUMNS: Record<string, string[]> = {
+  accounts: ['id', 'name', 'type', 'initial_balance', 'description', 'created_at', 'archived'],
+  categories: ['id', 'name', 'type', 'color', 'is_default'],
+  transactions: ['id', 'type', 'amount', 'account_id', 'category_id', 'date', 'note', 'created_at', 'updated_at'],
+  transfers: ['id', 'amount', 'from_account_id', 'to_account_id', 'date', 'note', 'created_at', 'updated_at'],
+  settings: ['key', 'value'],
+};
+
+function validateBackup(candidate: Database): void {
+  const integrity = candidate.exec('PRAGMA integrity_check');
+  if (!integrity.length || integrity[0].values[0]?.[0] !== 'ok') fail('فایل پشتیبان آسیب دیده است.', 'CORRUPT_DB');
+  const version = Number(candidate.exec('PRAGMA user_version')[0]?.values[0]?.[0] ?? 0);
+  if (version < 1) fail('ساختار فایل پشتیبان نامعتبر است.', 'CORRUPT_DB');
+  for (const [table, required] of Object.entries(REQUIRED_COLUMNS)) {
+    const found = candidate.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '${table}'`);
+    if (!found.length) fail('ساختار فایل پشتیبان نامعتبر است.', 'CORRUPT_DB');
+    const info = candidate.exec(`PRAGMA table_info(${table})`);
+    const columns = new Set((info[0]?.values ?? []).map((row) => String(row[1])));
+    for (const column of required) {
+      if (!columns.has(column)) fail('ساختار فایل پشتیبان نامعتبر است.', 'CORRUPT_DB');
+    }
+  }
+  const violations = candidate.exec('PRAGMA foreign_key_check');
+  if (violations.some((r) => r.values.length > 0)) fail('فایل پشتیبان دارای رکوردهای نامعتبر است.', 'CORRUPT_DB');
 }
 
 function restore(sourcePath: string): { ok: true } {
@@ -860,38 +927,61 @@ function restore(sourcePath: string): { ok: true } {
   if (!SQL) fail('پایگاه داده آماده نیست.', 'NOT_READY');
   const candidate = new SQL.Database(bytes);
   try {
-    const check = candidate.exec('PRAGMA integrity_check');
-    if (!check.length || check[0].values[0]?.[0] !== 'ok') fail('فایل پشتیبان آسیب دیده است.', 'CORRUPT_DB');
-    for (const table of ['accounts', 'categories', 'transactions', 'transfers', 'settings']) {
-      const found = candidate.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '${table}'`);
-      if (!found.length) fail('ساختار فایل پشتیبان نامعتبر است.', 'CORRUPT_DB');
-    }
+    validateBackup(candidate);
+    candidate.exec('PRAGMA foreign_keys = ON');
+    // Safety copy of the database we are about to replace.
     backup(path.join(path.dirname(dbFilePath), 'backups', `ledger-before-restore-${Date.now()}.sqlite`));
+    // Commit the new database to disk BEFORE swapping it in: if anything below
+    // throws, the currently open database stays open and fully usable.
+    writeDatabaseFile(dbFilePath, candidate.export());
     db!.close();
     db = candidate;
-    run('PRAGMA foreign_keys = ON');
-    persist();
     return { ok: true };
   } catch (error) {
+    // Never leave the module pointing at a closed or half-installed database.
+    if (db === candidate) db = null;
     try { candidate.close(); } catch { /* ignore */ }
     throw error;
   }
 }
 
+/** Every transaction/transfer, paged — a single `LIMIT` would silently truncate
+ *  what the UI presents as a complete export. */
+function collectTransactions(): Transaction[] {
+  const pageSize = 5000;
+  const rows: Transaction[] = [];
+  for (let offset = 0; ; offset += pageSize) {
+    const page = listTransactions({ limit: pageSize, offset }).rows;
+    rows.push(...page);
+    if (page.length < pageSize) break;
+  }
+  return rows;
+}
+
+function collectTransfers(): Transfer[] {
+  const pageSize = 5000;
+  const rows: Transfer[] = [];
+  for (let offset = 0; ; offset += pageSize) {
+    const page = listTransfers({ limit: pageSize, offset }).rows;
+    rows.push(...page);
+    if (page.length < pageSize) break;
+  }
+  return rows;
+}
+
 function exportCsv(kind: 'transactions' | 'transfers' | 'accounts', targetPath?: string): string {
-  const stamp = new Date().toISOString().slice(0, 10);
-  const target = targetPath || path.join(path.dirname(dbFilePath), 'exports', `ledger-${kind}-${stamp}.csv`);
+  const target = targetPath || path.join(path.dirname(dbFilePath), 'exports', `ledger-${kind}-${fileStamp()}.csv`);
   fs.mkdirSync(path.dirname(target), { recursive: true });
   let content = '\uFEFF';
   if (kind === 'transactions') {
     content += ['تاریخ (شمسی)', 'نوع', 'مبلغ (تومان)', 'حساب', 'دسته‌بندی', 'توضیحات'].map(esc).join(',') + '\n';
-    for (const t of listTransactions({ limit: 5000 }).rows) {
+    for (const t of collectTransactions()) {
       content += [toJalaaliString(t.date), t.type === 'income' ? 'درآمد' : 'هزینه', toTomanText(t.amount),
         t.account_name ?? '', t.category_name ?? '', t.note].map(esc).join(',') + '\n';
     }
   } else if (kind === 'transfers') {
     content += ['تاریخ (شمسی)', 'مبلغ (تومان)', 'از حساب', 'به حساب', 'توضیحات'].map(esc).join(',') + '\n';
-    for (const t of listTransfers()) {
+    for (const t of collectTransfers()) {
       content += [toJalaaliString(t.date), toTomanText(t.amount), t.from_account_name ?? '', t.to_account_name ?? '', t.note].map(esc).join(',') + '\n';
     }
   } else {
@@ -906,11 +996,16 @@ function exportCsv(kind: 'transactions' | 'transfers' | 'accounts', targetPath?:
   return target;
 }
 
+/** Exact Rial -> Toman text. Works on the absolute value because BigInt `/` and
+ *  `%` truncate toward zero, which would otherwise yield `-9999.-5`. */
 function toTomanText(rial: number): string {
   const value = BigInt(rial);
-  const whole = value / 10n;
-  const remainder = value % 10n;
-  return remainder === 0n ? whole.toString() : `${whole}.${remainder}`;
+  const negative = value < 0n;
+  const abs = negative ? -value : value;
+  const whole = abs / 10n;
+  const remainder = abs % 10n;
+  const text = remainder === 0n ? whole.toString() : `${whole}.${remainder}`;
+  return negative ? `-${text}` : text;
 }
 
 function toJalaaliString(iso: string): string {

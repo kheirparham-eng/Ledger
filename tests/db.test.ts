@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { closeLedger, executeOperation, initLedger } from '../shared/db';
 import type { Account, Category, DashboardData, ListResult, ReportData, Transaction, Transfer } from '../shared/types';
-import { formatDate, formatMoney, parseTomanToRial, rialToTomanInput } from '../src/lib/format';
+import { formatDate, formatMoney, normalizeMoneyDigits, parseTomanToRial, rialToTomanInput, sanitizeMoneyInput, todayIso } from '../src/lib/format';
 import { toGregorian, toJalaali } from 'jalaali-js';
 
 const WASM = path.resolve(process.cwd(), 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm');
@@ -53,6 +53,30 @@ describe('money and currency', () => {
     assert.equal(rialToTomanInput(1_000_010), '100001');
     assert.equal(parseTomanToRial(rialToTomanInput(8_999_999_999_999_995)), 8_999_999_999_999_995);
   });
+
+  it('rounds to the nearest Toman instead of truncating', () => {
+    const t = { display_unit: 'toman' as const, show_separators: true };
+    assert.equal(formatMoney(99_499_995, t), '۹,۹۵۰,۰۰۰ تومان');
+    assert.equal(formatMoney(12_500_005, t), '۱,۲۵۰,۰۰۱ تومان');
+    assert.equal(formatMoney(12_500_004, t), '۱,۲۵۰,۰۰۰ تومان');
+    assert.equal(formatMoney(4, t), '۰ تومان');
+    assert.equal(formatMoney(5, t), '۱ تومان');
+    assert.equal(formatMoney(-12_500_005, t), '-۱,۲۵۰,۰۰۱ تومان');
+    assert.equal(formatMoney(-4, t), '۰ تومان');
+  });
+
+  it('cleans money field input and keeps a single digit script', () => {
+    assert.equal(sanitizeMoneyInput('abc۱۲۵x000'), '۱۲۵000');
+    assert.equal(sanitizeMoneyInput('12.34'), '12.3');
+    assert.equal(sanitizeMoneyInput('1,234.5'), '1,234.5');
+    assert.equal(sanitizeMoneyInput('12.5,6'), '12.5');
+    assert.equal(normalizeMoneyDigits('abc۱۲۵x000'), '۱۲۵۰۰۰');
+    assert.equal(normalizeMoneyDigits('1250000.5'), '۱۲۵۰۰۰۰.۵');
+    assert.equal(normalizeMoneyDigits('12.34'), '۱۲.۳');
+    assert.equal(normalizeMoneyDigits(''), '');
+    // a cleaned value must always be accepted by the parser
+    assert.equal(parseTomanToRial(normalizeMoneyDigits('۱۲۳۴۵۶۷')), 12_345_670);
+  });
 });
 
 describe('Persian dates', () => {
@@ -68,6 +92,13 @@ describe('Persian dates', () => {
   it('displays Jalali dates in the interface', () => {
     assert.equal(formatDate('2025-03-21'), '۱۴۰۴/۰۱/۰۱');
     assert.equal(formatDate('2025-03-20'), '۱۴۰۳/۱۲/۳۰');
+  });
+
+  it('uses the local calendar date instead of the UTC one', () => {
+    // `toISOString().slice(0, 10)` would return yesterday's date between local
+    // midnight and the UTC offset (e.g. 00:00–03:30 in Iran).
+    assert.equal(todayIso(), new Date().toLocaleDateString('en-CA'));
+    assert.match(todayIso(), /^\d{4}-\d{2}-\d{2}$/);
   });
 });
 
@@ -201,6 +232,26 @@ describe('transfers', () => {
     await assert.rejects(() => op('transfers.create', { amount: 100, from_account_id: a.id, to_account_id: a.id, date: '2025-01-01' }), /متفاوت/);
     await assert.rejects(() => op('transfers.create', { amount: 100_001 * 10, from_account_id: a.id, to_account_id: b.id, date: '2025-01-01' }), /موجودی/);
   });
+
+  it('rejects an edit that would overdraw the source account', async () => {
+    const a = await account('مبدأ', 100_000);
+    const b = await account('مقصد', 0);
+    const tr = await op<Transfer>('transfers.create', { amount: 50_000 * 10, from_account_id: a.id, to_account_id: b.id, date: '2025-02-01' });
+    // 100_000 تومان available. Raising the transfer to 150_000 must fail even
+    // though the transfer being edited is excluded from the balance — adding
+    // its previous amount back would let the source account go to -50_000.
+    await assert.rejects(
+      () => op('transfers.update', { id: tr.id, amount: 150_000 * 10, from_account_id: a.id, to_account_id: b.id, date: '2025-02-01' }),
+      /موجودی/);
+    const after = await op<Account[]>('accounts.list');
+    assert.equal(after.find((x) => x.id === a.id)!.balance, 500_000);
+    assert.equal(after.find((x) => x.id === b.id)!.balance, 500_000);
+    // and the allowed direction still works
+    await op('transfers.update', { id: tr.id, amount: 100_000 * 10, from_account_id: a.id, to_account_id: b.id, date: '2025-02-01' });
+    const final = await op<Account[]>('accounts.list');
+    assert.equal(final.find((x) => x.id === a.id)!.balance, 0);
+    assert.equal(final.find((x) => x.id === b.id)!.balance, 1_000_000);
+  });
 });
 
 describe('categories', () => {
@@ -250,6 +301,23 @@ describe('reports and settings', () => {
     assert.equal(s.theme, 'dark');
     assert.equal(s.show_separators, false);
   });
+
+  it('buckets monthly reports by Persian month, not Gregorian', async () => {
+    const a = await account('اصلی', 0);
+    const inc = (await op<Category[]>('categories.list', { type: 'income' }))[0];
+    // 2025-03-20 = 29 Esfand 1403, 2025-03-22 = 2 Farvardin 1404:
+    // one Gregorian month, two Persian months (Nowruz boundary).
+    await tx('income', 10_000, a.id, inc.id, '2025-03-20');
+    await tx('income', 20_000, a.id, inc.id, '2025-03-22');
+    const report = await op<ReportData>('reports.summary');
+    const keys = report.monthly.map((m) => m.month);
+    assert.equal(report.monthly.length, 2, `got ${keys.join(', ')}`);
+    assert.ok(keys.includes('1403-12'), `got ${keys.join(', ')}`);
+    assert.ok(keys.includes('1404-01'), `got ${keys.join(', ')}`);
+    const dash = await op<DashboardData>('dashboard.summary');
+    assert.equal(dash.monthly.length, 2);
+    assert.ok(dash.monthly.every((m) => m.month === '1403-12' || m.month === '1404-01'));
+  });
 });
 
 describe('input validation and IPC safety', () => {
@@ -287,5 +355,21 @@ describe('backup and export', () => {
     assert.ok(content.includes('۱۴۰۴/۰۱/۰۱'));
     assert.ok(content.includes('"12345"'));
     assert.ok(content.includes('تومان'));
+  });
+
+  it('exports every row and neutralises spreadsheet formulas', async () => {
+    const a = await account('اصلی', 1_000_000);
+    const exp = (await op<Category[]>('categories.list', { type: 'expense' }))[0];
+    // more than one screenful (the list page shows 20) so a `LIMIT`-based
+    // export would silently drop rows
+    for (let i = 0; i < 26; i++) await tx('expense', 100, a.id, exp.id, '2025-01-10');
+    await op('transactions.create', { type: 'expense', amount: 100, account_id: a.id, category_id: exp.id, date: '2025-01-11', note: '=SUM(A1:A9)' });
+    const result = await op<{ path: string }>('data.exportCsv', { kind: 'transactions' });
+    const content = fs.readFileSync(result.path, 'utf8');
+    const lines = content.split('\n').filter((l) => l.trim());
+    assert.equal(lines.length, 28); // header + 27 rows
+    // a note starting with "=" must not reach Excel as a live formula
+    assert.ok(content.includes("'=SUM(A1:A9)"), 'formula should be prefixed');
+    assert.ok(!content.includes('"=SUM'), 'formula must not be quoted raw');
   });
 });

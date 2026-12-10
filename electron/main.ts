@@ -11,6 +11,17 @@ let mainWindow: BrowserWindow | null = null;
 // Compiled output lives in dist-electron/electron, so the project root is two levels up.
 const appRoot = path.join(__dirname, '..', '..');
 
+/** Local date used in generated file names (UTC would be a day behind). */
+function dateStamp(): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
+const CSP = isDev
+  ? "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: http://localhost:*"
+  : "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'";
+
 function wasmPath(): string {
   if (app.isPackaged) {
     return path.join(process.resourcesPath, 'app.asar', 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm');
@@ -84,18 +95,16 @@ async function createWindow() {
     },
   });
 
-  if (isDev) {
-    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-      callback({
-        responseHeaders: {
-          ...details.responseHeaders,
-          'Content-Security-Policy': [
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: http://localhost:*",
-          ],
-        },
-      });
+  // Applied in both development and production; `file://` documents also carry
+  // an equivalent <meta> CSP in index.html because response headers do not apply.
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    callback({
+      responseHeaders: {
+        ...details.responseHeaders,
+        'Content-Security-Policy': [CSP],
+      },
     });
-  }
+  });
 
   if (isDev && process.env.LEDGER_DEV_URL) {
     await mainWindow.loadURL(process.env.LEDGER_DEV_URL);
@@ -108,7 +117,7 @@ async function createWindow() {
 
 async function prepareDialogPayload(operation: string, payload: any): Promise<any> {
   if (operation === 'data.backup') {
-    const stamp = new Date().toISOString().slice(0, 10);
+    const stamp = dateStamp();
     const result = await dialog.showSaveDialog(mainWindow!, {
       title: 'ذخیره پشتیبان پایگاه داده',
       defaultPath: path.join(app.getPath('documents'), `ledger-backup-${stamp}.sqlite`),
@@ -127,7 +136,7 @@ async function prepareDialogPayload(operation: string, payload: any): Promise<an
     return { ...payload, path: result.filePaths[0] };
   }
   if (operation === 'data.exportCsv') {
-    const stamp = new Date().toISOString().slice(0, 10);
+    const stamp = dateStamp();
     const kind = payload?.kind === 'transfers' ? 'transfers' : payload?.kind === 'accounts' ? 'accounts' : 'transactions';
     const names: Record<string, string> = { transactions: 'تراکنش ها', transfers: 'انتقال ها', accounts: 'حساب ها' };
     const result = await dialog.showSaveDialog(mainWindow!, {

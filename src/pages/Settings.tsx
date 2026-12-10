@@ -13,18 +13,25 @@ export function SettingsPage() {
   const [restorePath, setRestorePath] = useState<string | null>(null);
   const [lastPath, setLastPath] = useState<string | null>(null);
 
+  // A cancelled dialog is not an error — never show an empty red toast for it.
+  const notify = (error: unknown) => {
+    const message = errorMessage(error);
+    if (message) toast(message, 'error');
+  };
+
   const update = async (patch: Record<string, unknown>, message = 'تنظیمات ذخیره شد.') => {
     try { await api('settings.update', patch); await refreshSettings(); toast(message); }
-    catch (e) { toast(errorMessage(e), 'error'); }
+    catch (e) { notify(e); }
   };
 
   const doBackup = async () => {
     setBusy('backup');
     try {
       const result = await api<{ path: string }>('data.backup');
+      if (!result?.path) throw new Error('مسیر پشتیبان مشخص نشد.');
       setLastPath(result.path);
       toast(`پشتیبان با موفقیت ذخیره شد: ${result.path.split(/[\\/]/).pop()}`);
-    } catch (e) { toast(errorMessage(e), 'error'); }
+    } catch (e) { notify(e); }
     finally { setBusy(''); }
   };
 
@@ -32,8 +39,9 @@ export function SettingsPage() {
     setBusy('restore');
     try {
       const result = await api<{ path: string }>('data.selectBackup');
+      if (!result?.path) return; // user closed the file dialog
       setRestorePath(result.path);
-    } catch (e) { toast(errorMessage(e), 'error'); }
+    } catch (e) { notify(e); }
     finally { setBusy(''); }
   };
 
@@ -44,7 +52,7 @@ export function SettingsPage() {
       await api('data.restore', { path: restorePath });
       setRestorePath(null); bump(); await refreshSettings();
       toast('پشتیبان با موفقیت بازیابی شد.');
-    } catch (e) { toast(errorMessage(e), 'error'); }
+    } catch (e) { notify(e); }
     finally { setBusy(''); }
   };
 
@@ -52,9 +60,10 @@ export function SettingsPage() {
     setBusy(kind);
     try {
       const result = await api<{ path: string }>('data.exportCsv', { kind });
+      if (!result?.path) throw new Error('مسیر فایل خروجی مشخص نشد.');
       setLastPath(result.path);
       toast('فایل CSV ایجاد شد.');
-    } catch (e) { toast(errorMessage(e), 'error'); }
+    } catch (e) { notify(e); }
     finally { setBusy(''); }
   };
 

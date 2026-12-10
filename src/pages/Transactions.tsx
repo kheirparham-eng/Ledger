@@ -51,12 +51,19 @@ export function TransactionsPage() {
       api<ListResult<Transaction>>('transactions.list', {
         search, type: type || 'all', account_id: accountId || 'all', category_id: categoryId || 'all',
         from, to, sort, limit: PAGE_SIZE, offset,
-      }).then((r) => { if (alive) { setRows(r.rows); setTotal(r.total); } })
+      }).then((r) => {
+        if (!alive) return;
+        setRows(r.rows); setTotal(r.total);
+        // Filters/deletions can shrink the result set below the current page.
+        // Without this the user is stuck on an empty "page 4 of 1".
+        if (r.total === 0) { if (offset !== 0) setOffset(0); }
+        else if (offset >= r.total) setOffset((Math.ceil(r.total / PAGE_SIZE) - 1) * PAGE_SIZE);
+      })
         .catch((e) => toast(errorMessage(e), 'error'))
         .finally(() => { if (alive) setLoading(false); });
     } else {
-      api<Transfer[]>('transfers.list', { from, to })
-        .then((r) => { if (alive) { setTransfers(r); setTotal(r.length); } })
+      api<ListResult<Transfer>>('transfers.list', { from, to, limit: PAGE_SIZE, offset })
+        .then((r) => { if (alive) { setTransfers(r.rows); setTotal(r.total); } })
         .catch((e) => toast(errorMessage(e), 'error'))
         .finally(() => { if (alive) setLoading(false); });
     }
@@ -118,7 +125,7 @@ export function TransactionsPage() {
           <div className="filter-field"><span>از تاریخ</span><DatePicker value={from} onChange={(v) => { setFrom(v); setOffset(0); }} placeholder="همه" /></div>
           <div className="filter-field"><span>تا تاریخ</span><DatePicker value={to} onChange={(v) => { setTo(v); setOffset(0); }} placeholder="همه" /></div>
           {tab === 'transactions' && <div className="filter-field"><span>مرتب‌سازی</span>
-            <Select value={sort} onChange={(v) => setSort(v as typeof sort)} options={[
+            <Select value={sort} onChange={(v) => { setSort(v as typeof sort); setOffset(0); }} options={[
               { value: 'date_desc', label: 'جدیدترین تاریخ' }, { value: 'date_asc', label: 'قدیمی‌ترین تاریخ' },
               { value: 'amount_desc', label: 'بیشترین مبلغ' }, { value: 'amount_asc', label: 'کمترین مبلغ' },
             ]} />
@@ -141,7 +148,7 @@ export function TransactionsPage() {
                   onDelete={(id) => setConfirm({ kind: 'transfer', id })} />
               : <div className="empty-inline">انتقالی با این فیلترها یافت نشد.</div>}
 
-        {tab === 'transactions' && total > PAGE_SIZE && (
+        {total > PAGE_SIZE && (
           <div className="pagination">
             <button className="icon-button" disabled={currentPage === 1} onClick={() => setOffset((currentPage - 2) * PAGE_SIZE)}><Icon name="chevronRight" size={17} /></button>
             <span>صفحه {toPersianDigits(currentPage)} از {toPersianDigits(pages)}</span>

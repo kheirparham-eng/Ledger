@@ -221,7 +221,12 @@ a { color: var(--primary); }
 .select-chevron { position: absolute; inset-inline-end: 11px; top: 12px; color: var(--text-muted); pointer-events: none; }
 
 .money-input { position: relative; }
-.money-field { padding-inline-start: 62px; direction: ltr; text-align: right; font-variant-numeric: tabular-nums; }
+/* Numeric entry is always left-to-right: text starts at the left edge and grows
+   rightwards, with reserved padding on the right for the unit badge. */
+.money-field {
+  direction: ltr; text-align: left; font-variant-numeric: tabular-nums;
+  padding-inline-start: 12px; padding-inline-end: 62px;
+}
 .money-unit {
   position: absolute; inset-inline-start: 1px; top: 1px; bottom: 1px; width: 56px;
   display: grid; place-items: center; font-size: 11.5px; color: var(--text-soft);

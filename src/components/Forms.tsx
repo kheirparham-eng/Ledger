@@ -19,9 +19,11 @@ function useLookups(open: boolean) {
   const [categories, setCategories] = useState<Category[]>([]);
   useEffect(() => {
     if (!open) return;
+    let alive = true;
     void Promise.all([api<Account[]>('accounts.list'), api<Category[]>('categories.list')])
-      .then(([a, c]) => { setAccounts(a); setCategories(c); })
+      .then(([a, c]) => { if (alive) { setAccounts(a); setCategories(c); } })
       .catch(() => undefined);
+    return () => { alive = false; };
   }, [open]);
   return { accounts, categories };
 }
@@ -43,22 +45,29 @@ export function TransactionFormModal({ open, id, onClose, onSaved, presetType }:
 
   useEffect(() => {
     if (!open) return;
+    // Guard against a response that lands after the modal was closed or pointed
+    // at another record — it would otherwise overwrite the freshly reset fields
+    // and let the user save a duplicate or the wrong record.
+    let alive = true;
     setError('');
     setType(presetType ?? 'expense');
     setAmount(''); setNote(''); setDate(todayIso());
     setAccountId(''); setCategoryId('');
     if (id) {
       void api<Transaction>('transactions.get', { id }).then((t) => {
+        if (!alive) return;
         setType(t.type); setAmount(rialToTomanInput(t.amount));
         setAccountId(t.account_id); setCategoryId(t.category_id);
         setDate(t.date); setNote(t.note);
-      }).catch((e) => setError(errorMessage(e)));
+      }).catch((e) => { if (alive) setError(errorMessage(e)); });
     } else {
       void api<Account[]>('accounts.list').then((a) => {
+        if (!alive) return;
         const first = a.find((x) => !x.archived);
         if (first) setAccountId(first.id);
-      });
+      }).catch(() => undefined);
     }
+    return () => { alive = false; };
   }, [open, id, presetType]);
 
   const visibleCategories = categories.filter((c) => c.type === type);
@@ -135,19 +144,23 @@ export function TransferFormModal({ open, id, onClose, onSaved }: FormProps) {
 
   useEffect(() => {
     if (!open) return;
+    let alive = true;
     setError(''); setAmount(''); setNote(''); setDate(todayIso()); setFromId(''); setToId('');
     if (id) {
       void api<Transfer>('transfers.get', { id }).then((t) => {
+        if (!alive) return;
         setFromId(t.from_account_id); setToId(t.to_account_id);
         setAmount(rialToTomanInput(t.amount)); setDate(t.date); setNote(t.note);
-      }).catch((e) => setError(errorMessage(e)));
+      }).catch((e) => { if (alive) setError(errorMessage(e)); });
     } else {
       void api<Account[]>('accounts.list').then((a) => {
+        if (!alive) return;
         const active = a.filter((x) => !x.archived);
         if (active[0]) setFromId(active[0].id);
         if (active[1]) setToId(active[1].id);
-      });
+      }).catch(() => undefined);
     }
+    return () => { alive = false; };
   }, [open, id]);
 
   const submit = async () => {
@@ -201,15 +214,18 @@ export function AccountFormModal({ open, id, onClose, onSaved }: FormProps) {
 
   useEffect(() => {
     if (!open) return;
+    let alive = true;
     setError(''); setName(''); setType('bank'); setBalance('0'); setDescription(''); setCreatedAt(todayIso());
     if (id) {
       void api<Account[]>('accounts.list').then((list) => {
+        if (!alive) return;
         const a = list.find((x) => x.id === id);
         if (!a) return;
         setName(a.name); setType(a.type); setBalance(rialToTomanInput(a.initial_balance));
         setDescription(a.description); setCreatedAt(a.created_at);
-      }).catch((e) => setError(errorMessage(e)));
+      }).catch((e) => { if (alive) setError(errorMessage(e)); });
     }
+    return () => { alive = false; };
   }, [open, id]);
 
   const submit = async () => {
@@ -267,14 +283,17 @@ export function CategoryFormModal({ open, id, presetType, onClose, onSaved }: Fo
 
   useEffect(() => {
     if (!open) return;
+    let alive = true;
     setError(''); setName(''); setType(presetType ?? 'expense'); setColor(COLORS[0]);
     if (id) {
       void api<Category[]>('categories.list').then((list) => {
+        if (!alive) return;
         const c = list.find((x) => x.id === id);
         if (!c) return;
         setName(c.name); setType(c.type); setColor(c.color);
-      }).catch((e) => setError(errorMessage(e)));
+      }).catch((e) => { if (alive) setError(errorMessage(e)); });
     }
+    return () => { alive = false; };
   }, [open, id, presetType]);
 
   const submit = async () => {

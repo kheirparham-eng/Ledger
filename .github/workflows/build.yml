@@ -26,7 +26,24 @@ jobs:
         run: npm test
 
       - name: Build installer
-        run: npm run dist
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          npm run dist *> build.log
+          $code = $LASTEXITCODE
+          if (Test-Path build.log) {
+            Write-Output '--- last 40 lines of the build log ---'
+            Get-Content build.log -Tail 40 | ForEach-Object { Write-Output $_ }
+            Write-Output '--- end of build log ---'
+            if ($code -ne 0) {
+              # Surface the failure as a public annotation so it can be read
+              # without signing in to GitHub (logs require an account).
+              $tail = (Get-Content build.log -Tail 20) -join '%0A'
+              if ($tail) { Write-Output "::error title=Build installer failed::$tail" }
+            }
+          }
+          if ($null -eq $code) { $code = 1 }
+          exit $code
 
       - name: Upload installer as artifact
         uses: actions/upload-artifact@v4

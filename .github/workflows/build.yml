@@ -3,6 +3,8 @@ name: Build Ledger (Windows installer)
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
 
@@ -14,7 +16,8 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          # Matches the version this project is developed and tested on.
+          node-version: '26'
 
       - name: Install dependencies
         run: npm ci

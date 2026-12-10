@@ -1,0 +1,1018 @@
+/**
+ * Ledger database layer.
+ *
+ * Uses sql.js (the official SQLite engine compiled to WebAssembly) so the app
+ * needs no native modules and works completely offline. The on-disk file is a
+ * standard SQLite database. All monetary values are stored as INTEGER Rial and
+ * all arithmetic is performed with BigInt, never floating point.
+ */
+import initSqlJs, { type Database } from 'sql.js';
+import { toJalaali } from 'jalaali-js';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import type {
+  Account,
+  AccountInput,
+  AccountType,
+  AppSettings,
+  Category,
+  CategoryInput,
+  DashboardData,
+  DateRange,
+  ListTransactionsPayload,
+  MonthPoint,
+  OperationName,
+  ReportData,
+  Transaction,
+  TransactionInput,
+  Transfer,
+  TransferInput,
+  TxType,
+} from './types';
+
+const APP_VERSION = '1.0.0';
+const MAX_RIAL = 9_000_000_000_000_000; // safely below Number.MAX_SAFE_INTEGER
+const DB_HEADER = 'SQLite format 3\u0000';
+
+export class DbError extends Error {
+  code: string;
+  constructor(message: string, code = 'ERROR') {
+    super(message);
+    this.code = code;
+    this.name = 'DbError';
+  }
+}
+
+function fail(message: string, code = 'VALIDATION'): never {
+  throw new DbError(message, code);
+}
+
+let SQL: Awaited<ReturnType<typeof initSqlJs>> | null = null;
+let db: Database | null = null;
+let dbFilePath = '';
+
+/* ------------------------------------------------------------------ */
+/* validation                                                          */
+/* ------------------------------------------------------------------ */
+
+function asString(value: unknown, name: string, max = 300): string {
+  if (typeof value !== 'string') fail(`«${name}» باید متن باشد.`);
+  const s = value.trim();
+  if (s.length > max) fail(`«${name}» خیلی طولانی است.`);
+  return s;
+}
+
+function requiredString(value: unknown, name: string, max = 300): string {
+  const s = asString(value ?? '', name, max);
+  if (!s) fail(`«${name}» الزامی است.`);
+  return s;
+}
+
+function asId(value: unknown, name: string): number {
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n <= 0) fail(`«${name}» نامعتبر است.`);
+  return n;
+}
+
+/** Amounts arrive from the renderer as integer Rial. */
+function asAmount(value: unknown, name: string, allowZero = false): number {
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n < (allowZero ? 0 : 1) || n > MAX_RIAL) {
+    fail(allowZero ? `«${name}» باید عددی معتبر باشد.` : `«${name}» باید بزرگتر از صفر باشد.`);
+  }
+  return n;
+}
+
+function asDate(value: unknown, name = 'تاریخ'): string {
+  const s = asString(value ?? '', name, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) fail(`«${name}» نامعتبر است.`);
+  const [y, m, d] = s.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
+    fail(`«${name}» نامعتبر است.`);
+  }
+  return s;
+}
+
+function optionalDate(value: unknown, name: string): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  return asDate(value, name);
+}
+
+function asType(value: unknown, name: string): TxType {
+  if (value !== 'income' && value !== 'expense') fail(`«${name}» نامعتبر است.`);
+  return value;
+}
+
+function asAccountType(value: unknown): AccountType {
+  if (value !== 'bank' && value !== 'cash' && value !== 'savings') fail('نوع حساب نامعتبر است.');
+  return value;
+}
+
+function asColor(value: unknown): string {
+  if (value === undefined || value === null || value === '') return '#64748b';
+  const s = asString(value, 'رنگ', 20);
+  if (!/^#[0-9a-fA-F]{6}$/.test(s)) fail('رنگ نامعتبر است.');
+  return s;
+}
+
+function asRange(payload: DateRange): { from?: string; to?: string } {
+  return { from: optionalDate(payload.from, 'تاریخ شروع'), to: optionalDate(payload.to, 'تاریخ پایان') };
+}
+
+/* ------------------------------------------------------------------ */
+/* low level helpers                                                   */
+/* ------------------------------------------------------------------ */
+
+function ensureDb(): Database {
+  if (!db) fail('پایگاه داده آماده نیست.', 'NOT_READY');
+  return db;
+}
+
+function all(sql: string, params: unknown[] = []): Record<string, any>[] {
+  const result = ensureDb().exec(sql, params as any);
+  if (!result.length) return [];
+  const { columns, values } = result[0];
+  return values.map((row) => {
+    const obj: Record<string, any> = {};
+    columns.forEach((c, i) => (obj[c] = row[i]));
+    return obj;
+  });
+}
+
+function one(sql: string, params: unknown[] = []): Record<string, any> | null {
+  return all(sql, params)[0] ?? null;
+}
+
+function run(sql: string, params: unknown[] = []) {
+  ensureDb().run(sql, params as any);
+}
+
+function persist() {
+  const database = ensureDb();
+  fs.mkdirSync(path.dirname(dbFilePath), { recursive: true });
+  const bytes = database.export();
+  const tmp = `${dbFilePath}.tmp`;
+  try {
+    fs.writeFileSync(tmp, Buffer.from(bytes));
+    fs.renameSync(tmp, dbFilePath);
+  } catch {
+    // Some Windows configurations refuse an atomic rename over an open file.
+    fs.writeFileSync(dbFilePath, Buffer.from(bytes));
+    if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+  }
+}
+
+function transactional<T>(fn: () => T): T {
+  run('BEGIN TRANSACTION');
+  try {
+    const result = fn();
+    run('COMMIT');
+    persist();
+    return result;
+  } catch (error) {
+    try { run('ROLLBACK'); } catch { /* ignore rollback failure */ }
+    throw error;
+  }
+}
+
+function esc(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  const s = String(value).replace(/"/g, '""');
+  return `"${s}"`;
+}
+
+/* ------------------------------------------------------------------ */
+/* initialization & migrations                                         */
+/* ------------------------------------------------------------------ */
+
+const DEFAULT_CATEGORIES: Array<{ name: string; type: TxType; color: string }> = [
+  { name: 'خوراک', type: 'expense', color: '#e07a5f' },
+  { name: 'حمل‌ونقل', type: 'expense', color: '#3d8bfd' },
+  { name: 'خرید', type: 'expense', color: '#9b5de5' },
+  { name: 'مسکن', type: 'expense', color: '#2a9d8f' },
+  { name: 'درمان', type: 'expense', color: '#ef476f' },
+  { name: 'تفریح', type: 'expense', color: '#f4a261' },
+  { name: 'آموزش', type: 'expense', color: '#457b9d' },
+  { name: 'قبوض', type: 'expense', color: '#d4a017' },
+  { name: 'سایر', type: 'expense', color: '#8d99ae' },
+  { name: 'حقوق', type: 'income', color: '#2a9d8f' },
+  { name: 'درآمد جانبی', type: 'income', color: '#3d8bfd' },
+  { name: 'هدیه', type: 'income', color: '#f4a261' },
+  { name: 'سرمایه‌گذاری', type: 'income', color: '#9b5de5' },
+  { name: 'سایر', type: 'income', color: '#8d99ae' },
+];
+
+export async function initLedger(filePath: string, wasmPath?: string): Promise<void> {
+  if (db) return;
+  SQL = await initSqlJs({
+    locateFile: () => wasmPath || path.join(process.cwd(), 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm'),
+  });
+  dbFilePath = filePath;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  if (fs.existsSync(filePath)) {
+    const bytes = fs.readFileSync(filePath);
+    if (bytes.length && bytes.subarray(0, 16).toString() !== DB_HEADER) {
+      fail('فایل پایگاه داده معتبر نیست.', 'CORRUPT_DB');
+    }
+    db = bytes.length ? new SQL.Database(bytes) : new SQL.Database();
+  } else {
+    db = new SQL.Database();
+  }
+
+  run('PRAGMA foreign_keys = ON');
+  const versionRow = one('PRAGMA user_version');
+  const version = Number(versionRow?.user_version ?? 0);
+
+  if (version < 1) {
+    run(`CREATE TABLE IF NOT EXISTS accounts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      type TEXT NOT NULL CHECK (type IN ('bank','cash','savings')),
+      initial_balance INTEGER NOT NULL DEFAULT 0,
+      description TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      archived INTEGER NOT NULL DEFAULT 0
+    )`);
+    run(`CREATE TABLE IF NOT EXISTS categories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      type TEXT NOT NULL CHECK (type IN ('income','expense')),
+      color TEXT NOT NULL DEFAULT '#64748b',
+      is_default INTEGER NOT NULL DEFAULT 0
+    )`);
+    run(`CREATE TABLE IF NOT EXISTS transactions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      type TEXT NOT NULL CHECK (type IN ('income','expense')),
+      amount INTEGER NOT NULL CHECK (amount > 0),
+      account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+      category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE RESTRICT,
+      date TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`);
+    run(`CREATE TABLE IF NOT EXISTS transfers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      amount INTEGER NOT NULL CHECK (amount > 0),
+      from_account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+      to_account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+      date TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      CHECK (from_account_id <> to_account_id)
+    )`);
+    run(`CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    )`);
+    run('CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(date)');
+    run('CREATE INDEX IF NOT EXISTS idx_tx_account ON transactions(account_id)');
+    run('CREATE INDEX IF NOT EXISTS idx_tx_category ON transactions(category_id)');
+    run('CREATE INDEX IF NOT EXISTS idx_transfer_date ON transfers(date)');
+    for (const c of DEFAULT_CATEGORIES) {
+      run('INSERT INTO categories (name, type, color, is_default) VALUES (?,?,?,1)', [c.name, c.type, c.color]);
+    }
+    run('PRAGMA user_version = 1');
+    persist();
+  }
+  // Future schema versions are migrated here, one step at a time, without
+  // touching existing user data.
+}
+
+export function closeLedger(): void {
+  if (db) {
+    try { persist(); } finally { db.close(); db = null; }
+  }
+}
+
+function todayIso(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+/* ------------------------------------------------------------------ */
+/* settings                                                            */
+/* ------------------------------------------------------------------ */
+
+const DEFAULT_SETTINGS: AppSettings = {
+  display_unit: 'toman',
+  theme: 'light',
+  show_separators: true,
+  first_run_complete: false,
+  app_version: APP_VERSION,
+};
+
+export function getSettings(): AppSettings {
+  const result = { ...DEFAULT_SETTINGS };
+  for (const row of all('SELECT key, value FROM settings')) {
+    try { (result as any)[row.key] = JSON.parse(row.value); } catch { /* ignore bad values */ }
+  }
+  return result;
+}
+
+function setSetting(key: string, value: unknown) {
+  run('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', [key, JSON.stringify(value)]);
+}
+
+/* ------------------------------------------------------------------ */
+/* balances                                                            */
+/* ------------------------------------------------------------------ */
+
+function computeBalances(excludeTxId?: number, excludeTransferId?: number): Map<number, bigint> {
+  const balances = new Map<number, bigint>();
+  for (const a of all('SELECT id, initial_balance FROM accounts')) {
+    balances.set(Number(a.id), BigInt(a.initial_balance));
+  }
+  for (const t of all('SELECT id, account_id, type, amount FROM transactions')) {
+    if (excludeTxId && Number(t.id) === excludeTxId) continue;
+    const current = balances.get(Number(t.account_id)) ?? 0n;
+    const amount = BigInt(t.amount);
+    balances.set(Number(t.account_id), t.type === 'income' ? current + amount : current - amount);
+  }
+  for (const t of all('SELECT id, from_account_id, to_account_id, amount FROM transfers')) {
+    if (excludeTransferId && Number(t.id) === excludeTransferId) continue;
+    const amount = BigInt(t.amount);
+    const from = balances.get(Number(t.from_account_id)) ?? 0n;
+    const to = balances.get(Number(t.to_account_id)) ?? 0n;
+    balances.set(Number(t.from_account_id), from - amount);
+    balances.set(Number(t.to_account_id), to + amount);
+  }
+  return balances;
+}
+
+function num(value: bigint): number {
+  if (value > BigInt(MAX_RIAL) || value < -BigInt(MAX_RIAL)) fail('مبلغ خارج از محدوده مجاز است.');
+  return Number(value);
+}
+
+function mapAccount(row: Record<string, any>, balances: Map<number, bigint>): Account {
+  return {
+    id: Number(row.id),
+    name: row.name,
+    type: row.type,
+    initial_balance: Number(row.initial_balance),
+    description: row.description ?? '',
+    created_at: row.created_at,
+    archived: Boolean(row.archived),
+    balance: num(balances.get(Number(row.id)) ?? 0n),
+  };
+}
+
+function mapCategory(row: Record<string, any>): Category {
+  const count = row.usage_count;
+  return {
+    id: Number(row.id),
+    name: row.name,
+    type: row.type,
+    color: row.color,
+    is_default: Boolean(row.is_default),
+    ...(count === undefined ? {} : { usage_count: Number(count) }),
+  };
+}
+
+function mapTransaction(row: Record<string, any>): Transaction {
+  return {
+    id: Number(row.id),
+    type: row.type,
+    amount: Number(row.amount),
+    account_id: Number(row.account_id),
+    category_id: Number(row.category_id),
+    date: row.date,
+    note: row.note ?? '',
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    account_name: row.account_name,
+    account_type: row.account_type,
+    category_name: row.category_name,
+    category_color: row.category_color,
+  };
+}
+
+function mapTransfer(row: Record<string, any>): Transfer {
+  return {
+    id: Number(row.id),
+    amount: Number(row.amount),
+    from_account_id: Number(row.from_account_id),
+    to_account_id: Number(row.to_account_id),
+    date: row.date,
+    note: row.note ?? '',
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    from_account_name: row.from_name,
+    to_account_name: row.to_name,
+  };
+}
+
+const TX_SELECT = `SELECT t.*, a.name AS account_name, a.type AS account_type,
+  c.name AS category_name, c.color AS category_color
+  FROM transactions t
+  LEFT JOIN accounts a ON a.id = t.account_id
+  LEFT JOIN categories c ON c.id = t.category_id`;
+
+const TRANSFER_SELECT = `SELECT r.*, a.name AS from_name, b.name AS to_name
+  FROM transfers r
+  LEFT JOIN accounts a ON a.id = r.from_account_id
+  LEFT JOIN accounts b ON b.id = r.to_account_id`;
+
+function requireAccount(id: number, allowArchived = false): Record<string, any> {
+  const row = one('SELECT * FROM accounts WHERE id = ?', [id]);
+  if (!row) fail('حساب یافت نشد.', 'NOT_FOUND');
+  if (!allowArchived && Number(row.archived) === 1) fail('این حساب بایگانی شده است.', 'ARCHIVED');
+  return row;
+}
+
+function requireCategory(id: number, type?: TxType): Record<string, any> {
+  const row = one('SELECT * FROM categories WHERE id = ?', [id]);
+  if (!row) fail('دسته‌بندی یافت نشد.', 'NOT_FOUND');
+  if (type && row.type !== type) fail('نوع دسته‌بندی با تراکنش مطابقت ندارد.');
+  return row;
+}
+
+/* ------------------------------------------------------------------ */
+/* accounts                                                            */
+/* ------------------------------------------------------------------ */
+
+function listAccounts(): Account[] {
+  const balances = computeBalances();
+  return all('SELECT * FROM accounts ORDER BY archived ASC, id ASC').map((r) => mapAccount(r, balances));
+}
+
+function createAccount(p: AccountInput): Account {
+  return transactional(() => {
+    const name = requiredString(p.name, 'نام حساب', 80);
+    const type = asAccountType(p.type);
+    const initial = p.initial_balance === undefined || p.initial_balance === null ? 0 : asAmount(p.initial_balance, 'موجودی اولیه', true);
+    const description = asString(p.description ?? '', 'توضیحات', 500);
+    const createdAt = optionalDate(p.created_at, 'تاریخ ایجاد') ?? todayIso();
+    if (one('SELECT id FROM accounts WHERE name = ? AND type = ?', [name, type])) {
+      fail('حسابی با این نام و نوع وجود دارد.', 'DUPLICATE');
+    }
+    run('INSERT INTO accounts (name, type, initial_balance, description, created_at, archived) VALUES (?,?,?,?,?,0)',
+      [name, type, initial, description, createdAt]);
+    const id = Number(one('SELECT last_insert_rowid() AS id')?.id);
+    return listAccounts().find((a) => a.id === id)!;
+  });
+}
+
+function updateAccount(p: AccountInput): Account {
+  return transactional(() => {
+    const id = asId(p.id, 'حساب');
+    requireAccount(id, true);
+    const name = requiredString(p.name, 'نام حساب', 80);
+    const type = asAccountType(p.type);
+    const initial = asAmount(p.initial_balance ?? 0, 'موجودی اولیه', true);
+    const description = asString(p.description ?? '', 'توضیحات', 500);
+    const createdAt = optionalDate(p.created_at, 'تاریخ ایجاد') ?? todayIso();
+    if (one('SELECT id FROM accounts WHERE name = ? AND type = ? AND id <> ?', [name, type, id])) {
+      fail('حسابی با این نام و نوع وجود دارد.', 'DUPLICATE');
+    }
+    run('UPDATE accounts SET name = ?, type = ?, initial_balance = ?, description = ?, created_at = ? WHERE id = ?',
+      [name, type, initial, description, createdAt, id]);
+    return listAccounts().find((a) => a.id === id)!;
+  });
+}
+
+function archiveAccount(idValue: unknown, archived: unknown): Account {
+  return transactional(() => {
+    const id = asId(idValue, 'حساب');
+    requireAccount(id, true);
+    run('UPDATE accounts SET archived = ? WHERE id = ?', [archived ? 1 : 0, id]);
+    return listAccounts().find((a) => a.id === id)!;
+  });
+}
+
+function deleteAccount(idValue: unknown): { id: number } {
+  return transactional(() => {
+    const id = asId(idValue, 'حساب');
+    requireAccount(id, true);
+    const tx = one('SELECT COUNT(*) AS c FROM transactions WHERE account_id = ?', [id]);
+    const tr = one('SELECT COUNT(*) AS c FROM transfers WHERE from_account_id = ? OR to_account_id = ?', [id, id]);
+    if (Number(tx?.c ?? 0) > 0 || Number(tr?.c ?? 0) > 0) {
+      fail('این حساب دارای تراکنش یا انتقال است. به جای حذف، آن را بایگانی کنید.', 'ACCOUNT_IN_USE');
+    }
+    run('DELETE FROM accounts WHERE id = ?', [id]);
+    return { id };
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* categories                                                          */
+/* ------------------------------------------------------------------ */
+
+function listCategories(type?: TxType): Category[] {
+  let sql = `SELECT c.*, (SELECT COUNT(*) FROM transactions t WHERE t.category_id = c.id) AS usage_count
+             FROM categories c`;
+  const params: unknown[] = [];
+  if (type) { sql += ' WHERE c.type = ?'; params.push(type); }
+  sql += ' ORDER BY c.type ASC, c.is_default DESC, c.id ASC';
+  return all(sql, params).map(mapCategory);
+}
+
+function createCategory(p: CategoryInput): Category {
+  return transactional(() => {
+    const name = requiredString(p.name, 'نام دسته‌بندی', 60);
+    const type = asType(p.type, 'نوع دسته‌بندی');
+    const color = asColor(p.color);
+    if (one('SELECT id FROM categories WHERE name = ? AND type = ?', [name, type])) {
+      fail('دسته‌بندی دیگری با همین نام وجود دارد.', 'DUPLICATE');
+    }
+    run('INSERT INTO categories (name, type, color, is_default) VALUES (?,?,?,0)', [name, type, color]);
+    const id = Number(one('SELECT last_insert_rowid() AS id')?.id);
+    return mapCategory(one('SELECT * FROM categories WHERE id = ?', [id])!);
+  });
+}
+
+function updateCategory(p: CategoryInput): Category {
+  return transactional(() => {
+    const id = asId(p.id, 'دسته‌بندی');
+    requireCategory(id);
+    const name = requiredString(p.name, 'نام دسته‌بندی', 60);
+    const type = asType(p.type, 'نوع دسته‌بندی');
+    const color = asColor(p.color);
+    const used = Number(one('SELECT COUNT(*) AS c FROM transactions WHERE category_id = ?', [id])?.c ?? 0);
+    if (used > 0) {
+      const old = requireCategory(id);
+      if (old.type !== type) fail('نوع دسته‌بندی استفاده‌شده قابل تغییر نیست. ابتدا تراکنش‌های آن را منتقل کنید.');
+    }
+    if (one('SELECT id FROM categories WHERE name = ? AND type = ? AND id <> ?', [name, type, id])) {
+      fail('دسته‌بندی دیگری با همین نام وجود دارد.', 'DUPLICATE');
+    }
+    run('UPDATE categories SET name = ?, type = ?, color = ? WHERE id = ?', [name, type, color, id]);
+    return mapCategory(one('SELECT * FROM categories WHERE id = ?', [id])!);
+  });
+}
+
+function deleteCategory(idValue: unknown, reassignTo?: unknown): { id: number; reassigned: number } {
+  return transactional(() => {
+    const id = asId(idValue, 'دسته‌بندی');
+    const category = requireCategory(id);
+    const used = Number(one('SELECT COUNT(*) AS c FROM transactions WHERE category_id = ?', [id])?.c ?? 0);
+    if (used > 0) {
+      if (reassignTo === undefined || reassignTo === null || reassignTo === '') {
+        fail('این دسته‌بندی در تراکنش‌ها استفاده شده است. لطفاً دسته‌بندی جایگزینی انتخاب کنید.', 'CATEGORY_IN_USE');
+      }
+      const target = asId(reassignTo, 'دسته‌بندی جایگزین');
+      const targetRow = requireCategory(target);
+      if (target === id || targetRow.type !== category.type) fail('دسته‌بندی جایگزین نامعتبر است.');
+      run('UPDATE transactions SET category_id = ?, updated_at = ? WHERE category_id = ?', [target, new Date().toISOString(), id]);
+      run('DELETE FROM categories WHERE id = ?', [id]);
+      return { id, reassigned: used };
+    }
+    run('DELETE FROM categories WHERE id = ?', [id]);
+    return { id, reassigned: 0 };
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* transactions                                                        */
+/* ------------------------------------------------------------------ */
+
+function listTransactions(p: ListTransactionsPayload = {}): { rows: Transaction[]; total: number } {
+  const where: string[] = [];
+  const params: unknown[] = [];
+  const range = asRange(p);
+  if (range.from) { where.push('t.date >= ?'); params.push(range.from); }
+  if (range.to) { where.push('t.date <= ?'); params.push(range.to); }
+  if (p.type && p.type !== 'all') { where.push('t.type = ?'); params.push(asType(p.type, 'نوع تراکنش')); }
+  if (p.account_id !== undefined && p.account_id !== 'all') {
+    where.push('t.account_id = ?'); params.push(asId(p.account_id, 'حساب'));
+  }
+  if (p.category_id !== undefined && p.category_id !== 'all') {
+    where.push('t.category_id = ?'); params.push(asId(p.category_id, 'دسته‌بندی'));
+  }
+  if (p.search && String(p.search).trim()) {
+    const q = `%${String(p.search).trim()}%`;
+    where.push('(t.note LIKE ? OR a.name LIKE ? OR c.name LIKE ? OR CAST(t.amount AS TEXT) LIKE ?)');
+    params.push(q, q, q, q);
+  }
+  const clause = where.length ? ` WHERE ${where.join(' AND ')}` : '';
+  const total = Number(one(`SELECT COUNT(*) AS c FROM transactions t
+    LEFT JOIN accounts a ON a.id = t.account_id
+    LEFT JOIN categories c ON c.id = t.category_id${clause}`, params)?.c ?? 0);
+
+  const sortMap: Record<string, string> = {
+    date_desc: 't.date DESC, t.id DESC',
+    date_asc: 't.date ASC, t.id ASC',
+    amount_desc: 't.amount DESC, t.id DESC',
+    amount_asc: 't.amount ASC, t.id ASC',
+  };
+  const sort = sortMap[p.sort ?? 'date_desc'] ?? sortMap.date_desc;
+  const limit = p.limit === undefined ? 1000 : Math.min(Math.max(Math.trunc(Number(p.limit)) || 0, 1), 5000);
+  const offset = Math.max(Math.trunc(Number(p.offset)) || 0, 0);
+  const rows = all(`${TX_SELECT}${clause} ORDER BY ${sort} LIMIT ? OFFSET ?`, [...params, limit, offset]);
+  return { rows: rows.map(mapTransaction), total };
+}
+
+function getTransaction(idValue: unknown): Transaction | null {
+  const id = asId(idValue, 'تراکنش');
+  const row = one(`${TX_SELECT} WHERE t.id = ?`, [id]);
+  return row ? mapTransaction(row) : null;
+}
+
+function createTransaction(p: TransactionInput): Transaction {
+  return transactional(() => {
+    const type = asType(p.type, 'نوع تراکنش');
+    const amount = asAmount(p.amount, 'مبلغ');
+    const accountId = asId(p.account_id, 'حساب');
+    const categoryId = asId(p.category_id, 'دسته‌بندی');
+    const date = asDate(p.date);
+    const note = asString(p.note ?? '', 'توضیحات', 500);
+    requireAccount(accountId);
+    requireCategory(categoryId, type);
+    if (type === 'expense') {
+      const available = computeBalances().get(accountId) ?? 0n;
+      if (available - BigInt(amount) < 0n) fail('موجودی حساب کافی نیست.', 'INSUFFICIENT_FUNDS');
+    }
+    const now = new Date().toISOString();
+    run(`INSERT INTO transactions (type, amount, account_id, category_id, date, note, created_at, updated_at)
+         VALUES (?,?,?,?,?,?,?,?)`, [type, amount, accountId, categoryId, date, note, now, now]);
+    const id = Number(one('SELECT last_insert_rowid() AS id')?.id);
+    return getTransaction(id)!;
+  });
+}
+
+function updateTransaction(p: TransactionInput): Transaction {
+  return transactional(() => {
+    const id = asId(p.id, 'تراکنش');
+    if (!getTransaction(id)) fail('تراکنش یافت نشد.', 'NOT_FOUND');
+    const type = asType(p.type, 'نوع تراکنش');
+    const amount = asAmount(p.amount, 'مبلغ');
+    const accountId = asId(p.account_id, 'حساب');
+    const categoryId = asId(p.category_id, 'دسته‌بندی');
+    const date = asDate(p.date);
+    const note = asString(p.note ?? '', 'توضیحات', 500);
+    requireAccount(accountId, true);
+    requireCategory(categoryId, type);
+    if (type === 'expense') {
+      const available = computeBalances(undefined, undefined).get(accountId) ?? 0n;
+      const current = one('SELECT type, amount, account_id FROM transactions WHERE id = ?', [id]);
+      let adjusted = available;
+      if (current && Number(current.account_id) === accountId) {
+        adjusted = current.type === 'income' ? available - BigInt(current.amount) : available + BigInt(current.amount);
+      }
+      if (adjusted - BigInt(amount) < 0n) fail('موجودی حساب کافی نیست.', 'INSUFFICIENT_FUNDS');
+    }
+    run(`UPDATE transactions SET type = ?, amount = ?, account_id = ?, category_id = ?, date = ?, note = ?, updated_at = ? WHERE id = ?`,
+      [type, amount, accountId, categoryId, date, note, new Date().toISOString(), id]);
+    return getTransaction(id)!;
+  });
+}
+
+function deleteTransaction(idValue: unknown): { id: number } {
+  return transactional(() => {
+    const id = asId(idValue, 'تراکنش');
+    if (!getTransaction(id)) fail('تراکنش یافت نشد.', 'NOT_FOUND');
+    run('DELETE FROM transactions WHERE id = ?', [id]);
+    return { id };
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* transfers                                                           */
+/* ------------------------------------------------------------------ */
+
+function listTransfers(p: DateRange = {}): Transfer[] {
+  const range = asRange(p);
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (range.from) { where.push('r.date >= ?'); params.push(range.from); }
+  if (range.to) { where.push('r.date <= ?'); params.push(range.to); }
+  const clause = where.length ? ` WHERE ${where.join(' AND ')}` : '';
+  return all(`${TRANSFER_SELECT}${clause} ORDER BY r.date DESC, r.id DESC LIMIT 1000`, params).map(mapTransfer);
+}
+
+function getTransfer(idValue: unknown): Transfer | null {
+  const id = asId(idValue, 'انتقال');
+  const row = one(`${TRANSFER_SELECT} WHERE r.id = ?`, [id]);
+  return row ? mapTransfer(row) : null;
+}
+
+function validateTransfer(p: TransferInput, excludeId?: number) {
+  const amount = asAmount(p.amount, 'مبلغ');
+  const from = asId(p.from_account_id, 'حساب مبدأ');
+  const to = asId(p.to_account_id, 'حساب مقصد');
+  const date = asDate(p.date);
+  const note = asString(p.note ?? '', 'توضیحات', 500);
+  if (from === to) fail('حساب مبدأ و مقصد باید متفاوت باشند.');
+  requireAccount(from, Boolean(excludeId));
+  requireAccount(to, Boolean(excludeId));
+  const balances = computeBalances(undefined, excludeId);
+  let available = balances.get(from) ?? 0n;
+  if (excludeId) {
+    const old = one('SELECT amount, from_account_id FROM transfers WHERE id = ?', [excludeId]);
+    if (old && Number(old.from_account_id) === from) available += BigInt(old.amount);
+  }
+  if (available - BigInt(amount) < 0n) fail('موجودی حساب مبدأ کافی نیست.', 'INSUFFICIENT_FUNDS');
+  return { amount, from, to, date, note };
+}
+
+function createTransfer(p: TransferInput): Transfer {
+  return transactional(() => {
+    const v = validateTransfer(p);
+    const now = new Date().toISOString();
+    run(`INSERT INTO transfers (amount, from_account_id, to_account_id, date, note, created_at, updated_at)
+         VALUES (?,?,?,?,?,?,?)`, [v.amount, v.from, v.to, v.date, v.note, now, now]);
+    const id = Number(one('SELECT last_insert_rowid() AS id')?.id);
+    return getTransfer(id)!;
+  });
+}
+
+function updateTransfer(p: TransferInput): Transfer {
+  return transactional(() => {
+    const id = asId(p.id, 'انتقال');
+    if (!getTransfer(id)) fail('انتقال یافت نشد.', 'NOT_FOUND');
+    const v = validateTransfer(p, id);
+    run(`UPDATE transfers SET amount = ?, from_account_id = ?, to_account_id = ?, date = ?, note = ?, updated_at = ? WHERE id = ?`,
+      [v.amount, v.from, v.to, v.date, v.note, new Date().toISOString(), id]);
+    return getTransfer(id)!;
+  });
+}
+
+function deleteTransfer(idValue: unknown): { id: number } {
+  return transactional(() => {
+    const id = asId(idValue, 'انتقال');
+    if (!getTransfer(id)) fail('انتقال یافت نشد.', 'NOT_FOUND');
+    run('DELETE FROM transfers WHERE id = ?', [id]);
+    return { id };
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* dashboard & reports                                                 */
+/* ------------------------------------------------------------------ */
+
+function monthKey(date: string): string {
+  return date.slice(0, 7);
+}
+
+function buildMonthly(rows: Record<string, any>[]): MonthPoint[] {
+  const map = new Map<string, MonthPoint>();
+  for (const r of rows) {
+    const key = monthKey(r.date);
+    if (!map.has(key)) map.set(key, { month: key, income: 0, expense: 0, net: 0 });
+    const point = map.get(key)!;
+    const amount = Number(r.amount);
+    if (r.type === 'income') point.income += amount; else point.expense += amount;
+  }
+  for (const point of map.values()) point.net = point.income - point.expense;
+  return [...map.values()].sort((a, b) => a.month.localeCompare(b.month)).slice(-12);
+}
+
+function categorySlices(rows: Record<string, any>[], total: number): Array<{ id: number; name: string; color: string; amount: number; percent: number }> {
+  const map = new Map<number, { id: number; name: string; color: string; amount: number }>();
+  for (const r of rows) {
+    const id = Number(r.category_id);
+    if (!map.has(id)) map.set(id, { id, name: r.category_name || 'دسته‌بندی حذف‌شده', color: r.category_color || '#8d99ae', amount: 0 });
+    map.get(id)!.amount += Number(r.amount);
+  }
+  return [...map.values()]
+    .sort((a, b) => b.amount - a.amount)
+    .map((s) => ({ ...s, percent: total > 0 ? Math.round((s.amount / total) * 1000) / 10 : 0 }));
+}
+
+function summary(rangeInput: DateRange): DashboardData {
+  const range = asRange(rangeInput);
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (range.from) { where.push('date >= ?'); params.push(range.from); }
+  if (range.to) { where.push('date <= ?'); params.push(range.to); }
+  const clause = where.length ? ` WHERE ${where.join(' AND ')}` : '';
+
+  const accounts = listAccounts();
+  const totalBalance = accounts.reduce((sum, a) => sum + BigInt(a.balance ?? 0), 0n);
+  const rows = all(`SELECT type, amount, date, category_id FROM transactions${clause}`, params);
+  let income = 0n;
+  let expense = 0n;
+  for (const r of rows) {
+    if (r.type === 'income') income += BigInt(r.amount); else expense += BigInt(r.amount);
+  }
+  const expenseClause = where.length ? `WHERE ${where.map((w) => `t.${w}`).join(' AND ')} AND` : 'WHERE';
+  const expenseRows = all(`SELECT t.category_id, t.amount, c.name AS category_name, c.color AS category_color
+    FROM transactions t LEFT JOIN categories c ON c.id = t.category_id
+    ${expenseClause} t.type = 'expense'`, params);
+
+  const recent = listTransactions({ limit: 6, from: range.from, to: range.to }).rows;
+  const monthly = buildMonthly(rows);
+  const last = monthly[monthly.length - 1] ?? null;
+  return {
+    totalBalance: num(totalBalance),
+    totalIncome: num(income),
+    totalExpense: num(expense),
+    netFlow: num(income - expense),
+    accountCount: accounts.length,
+    transactionCount: Number(one('SELECT COUNT(*) AS c FROM transactions')?.c ?? 0),
+    recent,
+    monthly,
+    expenseByCategory: categorySlices(expenseRows, Number(expense)),
+    latestMonth: last ? { income: last.income, expense: last.expense, net: last.net, label: last.month } : null,
+  };
+}
+
+function reports(rangeInput: DateRange): ReportData {
+  const range = asRange(rangeInput);
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (range.from) { where.push('t.date >= ?'); params.push(range.from); }
+  if (range.to) { where.push('t.date <= ?'); params.push(range.to); }
+  const clause = where.length ? ` WHERE ${where.join(' AND ')}` : '';
+  const rows = all(`SELECT t.type, t.amount, t.date, t.category_id, c.name AS category_name, c.color AS category_color
+    FROM transactions t LEFT JOIN categories c ON c.id = t.category_id${clause}`, params);
+  let income = 0n;
+  let expense = 0n;
+  for (const r of rows) {
+    if (r.type === 'income') income += BigInt(r.amount); else expense += BigInt(r.amount);
+  }
+  const accounts = listAccounts();
+  return {
+    monthly: buildMonthly(rows),
+    expenseByCategory: categorySlices(rows.filter((r) => r.type === 'expense'), Number(expense)),
+    incomeByCategory: categorySlices(rows.filter((r) => r.type === 'income'), Number(income)),
+    accountBalances: accounts.map((a) => ({ id: a.id, name: a.name, type: a.type, balance: a.balance ?? 0 })),
+    totals: {
+      income: num(income),
+      expense: num(expense),
+      savings: num(income - expense),
+      net: num(income - expense),
+    },
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* backup / restore / csv                                              */
+/* ------------------------------------------------------------------ */
+
+function backup(targetPath?: string): string {
+  ensureDb();
+  const stamp = new Date().toISOString().slice(0, 10);
+  const target = targetPath || path.join(path.dirname(dbFilePath), 'backups', `ledger-backup-${stamp}.sqlite`);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  persist();
+  fs.copyFileSync(dbFilePath, target);
+  return target;
+}
+
+function restore(sourcePath: string): { ok: true } {
+  const source = requiredString(sourcePath, 'مسیر فایل پشتیبان', 1000);
+  if (!fs.existsSync(source)) fail('فایل پشتیبان یافت نشد.', 'NOT_FOUND');
+  const bytes = fs.readFileSync(source);
+  if (bytes.subarray(0, 16).toString() !== DB_HEADER) fail('فایل پشتیبان معتبر نیست.', 'CORRUPT_DB');
+  if (!SQL) fail('پایگاه داده آماده نیست.', 'NOT_READY');
+  const candidate = new SQL.Database(bytes);
+  try {
+    const check = candidate.exec('PRAGMA integrity_check');
+    if (!check.length || check[0].values[0]?.[0] !== 'ok') fail('فایل پشتیبان آسیب دیده است.', 'CORRUPT_DB');
+    for (const table of ['accounts', 'categories', 'transactions', 'transfers', 'settings']) {
+      const found = candidate.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '${table}'`);
+      if (!found.length) fail('ساختار فایل پشتیبان نامعتبر است.', 'CORRUPT_DB');
+    }
+    backup(path.join(path.dirname(dbFilePath), 'backups', `ledger-before-restore-${Date.now()}.sqlite`));
+    db!.close();
+    db = candidate;
+    run('PRAGMA foreign_keys = ON');
+    persist();
+    return { ok: true };
+  } catch (error) {
+    try { candidate.close(); } catch { /* ignore */ }
+    throw error;
+  }
+}
+
+function exportCsv(kind: 'transactions' | 'transfers' | 'accounts', targetPath?: string): string {
+  const stamp = new Date().toISOString().slice(0, 10);
+  const target = targetPath || path.join(path.dirname(dbFilePath), 'exports', `ledger-${kind}-${stamp}.csv`);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  let content = '\uFEFF';
+  if (kind === 'transactions') {
+    content += ['تاریخ (شمسی)', 'نوع', 'مبلغ (تومان)', 'حساب', 'دسته‌بندی', 'توضیحات'].map(esc).join(',') + '\n';
+    for (const t of listTransactions({ limit: 5000 }).rows) {
+      content += [toJalaaliString(t.date), t.type === 'income' ? 'درآمد' : 'هزینه', toTomanText(t.amount),
+        t.account_name ?? '', t.category_name ?? '', t.note].map(esc).join(',') + '\n';
+    }
+  } else if (kind === 'transfers') {
+    content += ['تاریخ (شمسی)', 'مبلغ (تومان)', 'از حساب', 'به حساب', 'توضیحات'].map(esc).join(',') + '\n';
+    for (const t of listTransfers()) {
+      content += [toJalaaliString(t.date), toTomanText(t.amount), t.from_account_name ?? '', t.to_account_name ?? '', t.note].map(esc).join(',') + '\n';
+    }
+  } else {
+    content += ['نام حساب', 'نوع', 'موجودی اولیه (تومان)', 'موجودی فعلی (تومان)', 'تاریخ ایجاد', 'وضعیت', 'توضیحات'].map(esc).join(',') + '\n';
+    const typeLabel: Record<AccountType, string> = { bank: 'بانکی', cash: 'نقدی', savings: 'پس‌انداز' };
+    for (const a of listAccounts()) {
+      content += [a.name, typeLabel[a.type], toTomanText(a.initial_balance), toTomanText(a.balance ?? 0),
+        toJalaaliString(a.created_at), a.archived ? 'بایگانی' : 'فعال', a.description].map(esc).join(',') + '\n';
+    }
+  }
+  fs.writeFileSync(target, content, 'utf8');
+  return target;
+}
+
+function toTomanText(rial: number): string {
+  const value = BigInt(rial);
+  const whole = value / 10n;
+  const remainder = value % 10n;
+  return remainder === 0n ? whole.toString() : `${whole}.${remainder}`;
+}
+
+function toJalaaliString(iso: string): string {
+  const [y, m, d] = iso.split('-').map(Number);
+  const j = toJalaali(y, m, d);
+  const text = `${j.jy}/${String(j.jm).padStart(2, '0')}/${String(j.jd).padStart(2, '0')}`;
+  return text.replace(/[0-9]/g, (digit) => '۰۱۲۳۴۵۶۷۸۹'[Number(digit)]);
+}
+
+/* ------------------------------------------------------------------ */
+/* operation dispatcher                                                */
+/* ------------------------------------------------------------------ */
+
+const ALLOWED: Set<string> = new Set<OperationName>([
+  'health', 'settings.get', 'settings.update',
+  'accounts.list', 'accounts.create', 'accounts.update', 'accounts.archive', 'accounts.delete',
+  'categories.list', 'categories.create', 'categories.update', 'categories.delete',
+  'transactions.list', 'transactions.get', 'transactions.create', 'transactions.update', 'transactions.delete',
+  'transfers.list', 'transfers.get', 'transfers.create', 'transfers.update', 'transfers.delete',
+  'dashboard.summary', 'reports.summary', 'data.backup', 'data.selectBackup', 'data.restore', 'data.exportCsv',
+]);
+
+type SettingsUpdate = Partial<Pick<AppSettings, 'display_unit' | 'theme' | 'show_separators' | 'first_run_complete'>>;
+
+export function executeOperation(name: string, payload: any = {}): Promise<any> {
+  if (!ALLOWED.has(name)) return Promise.reject(new DbError('عملیات نامعتبر است.', 'BAD_OPERATION'));
+  try {
+    let result: any;
+    switch (name) {
+      case 'health':
+        result = { ok: true, version: APP_VERSION, dbPath: dbFilePath };
+        break;
+      case 'settings.get':
+        result = getSettings();
+        break;
+      case 'settings.update': {
+        const p = (payload ?? {}) as SettingsUpdate;
+        let changed = false;
+        transactional(() => {
+          if (p.display_unit !== undefined) {
+            if (p.display_unit !== 'toman' && p.display_unit !== 'rial') fail('واحد پول نامعتبر است.');
+            setSetting('display_unit', p.display_unit); changed = true;
+          }
+          if (p.theme !== undefined) {
+            if (p.theme !== 'light' && p.theme !== 'dark') fail('پوسته نامعتبر است.');
+            setSetting('theme', p.theme); changed = true;
+          }
+          if (p.show_separators !== undefined) {
+            if (typeof p.show_separators !== 'boolean') fail('تنظیم jداکننده نامعتبر است.');
+            setSetting('show_separators', p.show_separators); changed = true;
+          }
+          if (p.first_run_complete !== undefined) {
+            setSetting('first_run_complete', Boolean(p.first_run_complete)); changed = true;
+          }
+        });
+        result = { ok: true, changed };
+        break;
+      }
+      case 'accounts.list': result = listAccounts(); break;
+      case 'accounts.create': result = createAccount(payload); break;
+      case 'accounts.update': result = updateAccount(payload); break;
+      case 'accounts.archive': result = archiveAccount(payload.id, payload.archived); break;
+      case 'accounts.delete': result = deleteAccount(payload.id); break;
+      case 'categories.list': result = listCategories(payload.type); break;
+      case 'categories.create': result = createCategory(payload); break;
+      case 'categories.update': result = updateCategory(payload); break;
+      case 'categories.delete': result = deleteCategory(payload.id, payload.reassign_to); break;
+      case 'transactions.list': result = listTransactions(payload ?? {}); break;
+      case 'transactions.get': result = getTransaction(payload.id); break;
+      case 'transactions.create': result = createTransaction(payload); break;
+      case 'transactions.update': result = updateTransaction(payload); break;
+      case 'transactions.delete': result = deleteTransaction(payload.id); break;
+      case 'transfers.list': result = listTransfers(payload ?? {}); break;
+      case 'transfers.get': result = getTransfer(payload.id); break;
+      case 'transfers.create': result = createTransfer(payload); break;
+      case 'transfers.update': result = updateTransfer(payload); break;
+      case 'transfers.delete': result = deleteTransfer(payload.id); break;
+      case 'dashboard.summary': result = summary(payload ?? {}); break;
+      case 'reports.summary': result = reports(payload ?? {}); break;
+      case 'data.backup': result = { path: backup(payload?.path) }; break;
+      case 'data.selectBackup': {
+        const selected = requiredString(payload?.path, 'مسیر فایل پشتیبان', 1000);
+        if (!fs.existsSync(selected)) fail('فایل پشتیبان یافت نشد.', 'NOT_FOUND');
+        result = { path: selected };
+        break;
+      }
+      case 'data.restore': result = restore(payload.path); break;
+      case 'data.exportCsv': {
+        const kind = payload?.kind;
+        if (kind !== 'transactions' && kind !== 'transfers' && kind !== 'accounts') fail('نوع خروجی نامعتبر است.');
+        result = { path: exportCsv(kind, payload?.path) };
+        break;
+      }
+      default:
+        fail('عملیات نامعتبر است.', 'BAD_OPERATION');
+    }
+    return Promise.resolve(result);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+export function getDbFilePath(): string {
+  return dbFilePath;
+}

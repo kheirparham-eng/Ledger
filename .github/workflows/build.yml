@@ -8,13 +8,18 @@ on:
     tags:
       - 'v*'
 
+# The release step needs to create/update a GitHub release and upload the
+# installer; the default token for new repositories is read-only.
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           # Matches the version this project is developed and tested on.
           node-version: '26'

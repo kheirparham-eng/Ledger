@@ -38,13 +38,27 @@ export function AccountsPage() {
     if (!confirm) return;
     setBusy(true);
     try {
-      await api('accounts.delete', { id: confirm.id });
-      toast('حساب حذف شد.'); bump(); setConfirm(null);
+      const res = await api<{ id: number; transactions: number; transfers: number }>('accounts.delete', { id: confirm.id });
+      const parts = [`حساب «${confirm.name}» حذف شد.`];
+      if (res.transactions) parts.push(`${toPersianDigits(res.transactions)} تراکنش آن نیز حذف شد.`);
+      if (res.transfers) parts.push(`${toPersianDigits(res.transfers)} انتقال آن نیز حذف شد.`);
+      toast(parts.join(' '), 'success');
+      bump(); setConfirm(null);
     } catch (e) { toast(errorMessage(e), 'error'); }
     finally { setBusy(false); }
   };
 
   if (loading) return <div className="loading-state"><span className="spinner" />در حال بارگذاری حساب‌ها…</div>;
+
+  // What the pending delete would remove, so the confirmation can say so.
+  const txCount = confirm?.transaction_count ?? 0;
+  const trCount = confirm?.transfer_count ?? 0;
+  const used = txCount + trCount > 0;
+  const usage = txCount > 0 && trCount > 0
+    ? `این حساب تاکنون ${toPersianDigits(txCount)} تراکنش و ${toPersianDigits(trCount)} انتقال دارد؛`
+    : txCount > 0
+      ? `این حساب تاکنون ${toPersianDigits(txCount)} تراکنش دارد؛`
+      : `این حساب در ${toPersianDigits(trCount)} انتقال شرکت دارد؛`;
 
   return (
     <div className="page-stack">
@@ -90,7 +104,7 @@ export function AccountsPage() {
                 <div className="row-actions">
                   <button className="icon-button" title="ویرایش" onClick={() => openModal({ kind: 'account', id: a.id })}><Icon name="edit" size={16} /></button>
                   <button className="icon-button" title={a.archived ? 'فعال کردن' : 'بایگانی'} onClick={() => toggleArchive(a)}><Icon name="archive" size={16} /></button>
-                  <button className="icon-button danger" title="حذف" onClick={() => setConfirm(a)}><Icon name="trash" size={16} /></button>
+                  <button className="icon-button danger" title={(a.transaction_count ?? 0) + (a.transfer_count ?? 0) > 0 ? 'حذف حساب و تمام تراکنش‌ها و انتقال‌های آن' : 'حذف'} onClick={() => setConfirm(a)}><Icon name="trash" size={16} /></button>
                 </div>
               </div>
             </article>
@@ -99,7 +113,16 @@ export function AccountsPage() {
       )}
 
       <ConfirmDialog open={confirm !== null} title="حذف حساب"
-        message={<>آیا مطمئن هستید که می‌خواهید حساب «{confirm?.name}» را حذف کنید؟ حساب‌های دارای تراکنش قابل حذف نیستند؛ می‌توانید آن‌ها را بایگانی کنید.</>}
+        message={
+          <>
+            آیا مطمئن هستید که می‌خواهید حساب «<bdi>{confirm?.name}</bdi>» را حذف کنید؟
+            {used && (
+              <> {usage} با حذف حساب، همه آن‌ها نیز حذف می‌شوند و قابل بازگشت نیستند.</>
+            )}
+            {trCount > 0 && ' موجودی حساب‌های دیگری که در این انتقال‌ها شرکت کرده‌اند نیز تغییر خواهد کرد.'}
+            {used && ' برای نگه‌داشتن تاریخچه می‌توانید به‌جای حذف، حساب را بایگانی کنید.'}
+          </>
+        }
         confirmLabel="حذف حساب" danger busy={busy} onConfirm={doDelete} onClose={() => setConfirm(null)} />
     </div>
   );

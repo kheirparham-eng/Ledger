@@ -376,6 +376,8 @@ function mapAccount(row: Record<string, any>, balances: Map<number, bigint>): Ac
     created_at: row.created_at,
     archived: Boolean(row.archived),
     balance: num(balances.get(Number(row.id)) ?? 0n),
+    ...(row.transaction_count === undefined ? {} : { transaction_count: Number(row.transaction_count) }),
+    ...(row.transfer_count === undefined ? {} : { transfer_count: Number(row.transfer_count) }),
   };
 }
 
@@ -455,7 +457,12 @@ function requireCategory(id: number, type?: TxType): Record<string, any> {
 
 function listAccounts(): Account[] {
   const balances = computeBalances();
-  return all('SELECT * FROM accounts ORDER BY archived ASC, id ASC').map((r) => mapAccount(r, balances));
+  // Counts let the UI warn about what a delete would remove before it happens.
+  const sql = `SELECT a.*,
+      (SELECT COUNT(*) FROM transactions t WHERE t.account_id = a.id) AS transaction_count,
+      (SELECT COUNT(*) FROM transfers r WHERE r.from_account_id = a.id OR r.to_account_id = a.id) AS transfer_count
+    FROM accounts a ORDER BY a.archived ASC, a.id ASC`;
+  return all(sql).map((r) => mapAccount(r, balances));
 }
 
 function createAccount(p: AccountInput): Account {
@@ -504,17 +511,22 @@ function archiveAccount(idValue: unknown, archived: unknown): Account {
   });
 }
 
-function deleteAccount(idValue: unknown): { id: number } {
+/**
+ * Deletes an account even when it has been used. Its transactions and the
+ * transfers it takes part in are removed first: the schema declares
+ * ON DELETE RESTRICT and neither record can outlive its account. Everything
+ * happens inside one transaction, so a failure leaves the data untouched.
+ */
+function deleteAccount(idValue: unknown): { id: number; transactions: number; transfers: number } {
   return transactional(() => {
     const id = asId(idValue, 'حساب');
     requireAccount(id, true);
-    const tx = one('SELECT COUNT(*) AS c FROM transactions WHERE account_id = ?', [id]);
-    const tr = one('SELECT COUNT(*) AS c FROM transfers WHERE from_account_id = ? OR to_account_id = ?', [id, id]);
-    if (Number(tx?.c ?? 0) > 0 || Number(tr?.c ?? 0) > 0) {
-      fail('این حساب دارای تراکنش یا انتقال است. به جای حذف، آن را بایگانی کنید.', 'ACCOUNT_IN_USE');
-    }
+    const transactions = Number(one('SELECT COUNT(*) AS c FROM transactions WHERE account_id = ?', [id])?.c ?? 0);
+    const transfers = Number(one('SELECT COUNT(*) AS c FROM transfers WHERE from_account_id = ? OR to_account_id = ?', [id, id])?.c ?? 0);
+    run('DELETE FROM transactions WHERE account_id = ?', [id]);
+    run('DELETE FROM transfers WHERE from_account_id = ? OR to_account_id = ?', [id, id]);
     run('DELETE FROM accounts WHERE id = ?', [id]);
-    return { id };
+    return { id, transactions, transfers };
   });
 }
 

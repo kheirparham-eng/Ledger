@@ -123,13 +123,44 @@ describe('schema and accounts', () => {
     await assert.rejects(() => tx('income', 100, a.id, inc[0].id), /بایگانی/);
   });
 
-  it('refuses to delete an account that is in use', async () => {
+  it('deletes an account even when it has transactions and transfers', async () => {
     const a = await account('جاری', 10_000);
-    const inc = (await op<Category[]>('categories.list', { type: 'income' }))[0];
+    const b = await account('دوم', 20_000);
+    const cats = await op<Category[]>('categories.list');
+    const inc = cats.find((c) => c.type === 'income')!;
+    const exp = cats.find((c) => c.type === 'expense')!;
     await tx('income', 500, a.id, inc.id);
-    await assert.rejects(() => op('accounts.delete', { id: a.id }), /بایگانی/);
+    await tx('expense', 200, a.id, exp.id);
+    await op('transfers.create', { amount: 5_000 * 10, from_account_id: a.id, to_account_id: b.id, date: '2025-02-01' });
+
+    // The counts shown in the confirmation dialog must be accurate.
+    const before = await op<Account[]>('accounts.list');
+    const target = before.find((x) => x.id === a.id)!;
+    assert.equal(target.transaction_count, 2);
+    assert.equal(target.transfer_count, 1);
+    assert.equal(before.find((x) => x.id === b.id)!.transfer_count, 1);
+    assert.equal(before.find((x) => x.id === a.id)!.balance, 53_000);
+
+    const res = await op<{ id: number; transactions: number; transfers: number }>('accounts.delete', { id: a.id });
+    assert.equal(res.id, a.id);
+    assert.equal(res.transactions, 2);
+    assert.equal(res.transfers, 1);
+
+    const after = await op<Account[]>('accounts.list');
+    assert.ok(!after.some((x) => x.id === a.id));
+    // The transfer went with the account, so b returns to its opening balance
+    // and no report keeps counting money that no longer exists.
+    const survivor = after.find((x) => x.id === b.id)!;
+    assert.equal(survivor.balance, 200_000);
+    assert.equal(survivor.transfer_count, 0);
+    const dash = await op<DashboardData>('dashboard.summary');
+    assert.equal(dash.totalBalance, 200_000);
+
+    // An unused account still deletes, with nothing removed alongside it.
     const empty = await account('خالی', 0);
-    await op('accounts.delete', { id: empty.id });
+    const res2 = await op<{ id: number; transactions: number; transfers: number }>('accounts.delete', { id: empty.id });
+    assert.equal(res2.transactions, 0);
+    assert.equal(res2.transfers, 0);
     assert.equal((await op<Account[]>('accounts.list')).length, 1);
   });
 });

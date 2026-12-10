@@ -14,6 +14,8 @@ export interface Account {
   created_at: string; // YYYY-MM-DD
   archived: boolean;
   balance?: number; // integer Rial, calculated
+  transaction_count?: number; // records that would be removed by a delete
+  transfer_count?: number; // transfers that would be removed by a delete
 }
 
 export interface Category {

@@ -124,7 +124,7 @@ export function SettingsPage() {
         </div>
         {lastPath && (
           <div className="path-note">
-            <Icon name="folder" size={16} /><span className="path-text">{lastPath}</span>
+            <Icon name="folder" size={16} /><span className="path-text" title={lastPath}>{lastPath}</span>
             <button className="link-button" onClick={() => void openPath(lastPath)}>نمایش در پوشه</button>
           </div>
         )}

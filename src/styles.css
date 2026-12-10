@@ -34,7 +34,9 @@
   --shadow-lg: 0 24px 60px rgba(11, 23, 42, 0.22);
   --radius: 14px;
   --radius-sm: 9px;
-  --font: 'Segoe UI', 'IRANSans', 'Vazir', Tahoma, Arial, sans-serif;
+  /* Vazirmatn Variable first: it is bundled locally (see src/main.tsx) and
+     covers Persian, Persian digits and Latin. The rest are fallbacks only. */
+  --font: 'Vazirmatn Variable', 'Vazirmatn', 'Segoe UI', Tahoma, Arial, sans-serif;
 }
 
 [data-theme='dark'] {
@@ -83,6 +85,51 @@ button { cursor: pointer; }
 button:disabled { cursor: not-allowed; opacity: 0.55; }
 h1, h2, h3, p { margin: 0; }
 a { color: var(--primary); }
+
+/* ----------------------------- typography ------------------------------
+   The interface is Persian/RTL. Latin runs — code, numbers, URLs and mixed
+   Persian–English text — get their own bidi scope so they never reorder the
+   Persian text around them, and user-entered names take their direction from
+   their own first strong character instead of inheriting the page direction. */
+
+code, pre, .code {
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, 'Courier New', monospace;
+  direction: ltr;
+  unicode-bidi: isolate;
+  font-variant-numeric: tabular-nums;
+}
+code {
+  background: var(--surface-soft); border: 1px solid var(--border);
+  border-radius: 5px; padding: 1px 5px; font-size: 0.92em;
+}
+
+/* Numbers, money, paths and chart labels stay left-to-right and isolated. */
+.stat-value,
+.summary-row strong,
+.account-balance strong,
+.balance-banner div:nth-child(2) strong,
+.legend-value,
+.donut-center-value,
+.path-text,
+.money-field,
+.data-table .num {
+  unicode-bidi: isolate;
+}
+
+/* User-entered text: isolated so an English run can never reorder the Persian
+   text around it, while the paragraph stays RTL and lines up on the right like
+   the rest of the interface. */
+.tx-cell strong,
+.tx-cell small,
+.account-title h3,
+.account-description,
+.legend-name,
+.muted {
+  unicode-bidi: isolate;
+}
+
+/* Every chart label uses the bundled Persian font. */
+.chart-svg text { font-family: var(--font); }
 
 ::selection { background: var(--primary-soft); color: var(--text); }
 

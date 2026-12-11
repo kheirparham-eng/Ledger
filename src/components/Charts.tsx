@@ -190,12 +190,12 @@ export function NetWorthChart({ data, settings }: { data: NetWorthPoint[]; setti
             <rect x={x(i) - 14} y={top} width={28} height={plotH} fill="transparent" />
           </g>
         ))}
-        {data.length > 1 && <text x={left} y={h - 6} textAnchor="start" className="axis-text">{data[0].date}</text>}
-        {data.length > 1 && <text x={w - right} y={h - 6} textAnchor="end" className="axis-text">{data[data.length - 1].date}</text>}
+        {data.length > 1 && <text x={left} y={h - 6} textAnchor="start" className="axis-text">{formatDate(data[0].date)}</text>}
+        {data.length > 1 && <text x={w - right} y={h - 6} textAnchor="end" className="axis-text">{formatDate(data[data.length - 1].date)}</text>}
       </svg>
       {hover !== null && (
         <div className="chart-tooltip" style={{ left: `${(x(hover) / w) * 100}%`, top: '8%' }}>
-          <strong>{data[hover].date}</strong>
+          <strong>{formatDate(data[hover].date)}</strong>
           <span>موجودی کل: {formatAmount(data[hover].balance, settings)}</span>
         </div>
       )}

@@ -36,7 +36,7 @@ import type {
   TxType,
 } from './types';
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.2.1';
 const MAX_RIAL = 9_000_000_000_000_000; // safely below Number.MAX_SAFE_INTEGER
 const DB_HEADER = 'SQLite format 3\u0000';
 
